@@ -275,9 +275,9 @@ Column options are used to aid guessing BigQuery schema, or to define conversion
     - An offset in the input (`%z`, `%Z`) is replaced by `timezone`, not converted into it.
     - For example, `2020/05/01 23:00:00 +0000` with `timezone: Asia/Tokyo` becomes `2020-05-01 23:00:00.000000 +09:00` as `TIMESTAMP`.
     - The same input becomes `2020-05-01` as `DATE`.
-    - A `DATE` does not use `timestamp_format`.
-    - It is read as `%Y-%m-%d`, `%Y/%m/%d`, `%Y%m%d` or `%d/%m/%Y`, with any time after it ignored.
-    - Only a shape none of these matches is read with `timestamp_format`.
+    - A `DATE` is read as `Time.parse` reads it, before `timestamp_format` is looked at.
+    - The shapes read are `%Y-%m-%d`, `%Y/%m/%d`, `%Y%m%d` and `%d/%m/%Y`, with any time after the date ignored.
+    - A shape none of these matches is read with `timestamp_format`.
     - So `01/05/2020` is the 1st of May even with `timestamp_format: %m/%d/%Y`, as in the ruby plugin.
     - And `12/25/2020` is an error, as in the ruby plugin.
   - **description**: Description for BigQuery field

@@ -70,18 +70,53 @@ public class TestRubyCompatibleTimeParser {
         MAY_1_23H, RubyCompatibleTimeParser.strptime("2020/05/01 23:00:00 MDT", pattern, TOKYO));
   }
 
-  // A pattern with a java: or ruby: prefix only takes a fixed-offset timezone (embulk's
-  // TimestampFormatter resolves a prefixed pattern with a ZoneOffset), as before this change.
+  // A java: pattern is re-read the way embulk's JavaTimestampFormatter reads it, case-insensitive;
+  // a ruby: pattern's zone name is undone with ruby's own table, as its resolver used (JST is not
+  // in it, so the parse took the default, UTC, and the wall clock is still as written).
   @Test
   public void testStrptimeReadsAJavaPatternAndARubyPrefix() {
     assertEquals(
         MAY_1_23H,
         RubyCompatibleTimeParser.strptime(
-            "2020/05/01 23:00:00 +0000", "java:yyyy/MM/dd HH:mm:ss xx", "+09:00"));
+            "2020/05/01 23:00:00 +0000", "java:yyyy/MM/dd HH:mm:ss xx", TOKYO));
     assertEquals(
         MAY_1_23H,
         RubyCompatibleTimeParser.strptime(
-            "2020/05/01 23:00:00 +0000", "ruby:%Y/%m/%d %H:%M:%S %z", "+09:00"));
+            "2020/05/01 11:00:00 pm +0000", "java:yyyy/MM/dd hh:mm:ss a xx", TOKYO));
+    assertEquals(
+        MAY_1_23H,
+        RubyCompatibleTimeParser.strptime(
+            "2020/05/01 23:00:00 +0000", "ruby:%Y/%m/%d %H:%M:%S %z", TOKYO));
+    assertEquals(
+        MAY_1_23H,
+        RubyCompatibleTimeParser.strptime(
+            "2020/05/01 23:00:00 PDT", "ruby:%Y/%m/%d %H:%M:%S %Z", TOKYO));
+    assertEquals(
+        MAY_1_23H,
+        RubyCompatibleTimeParser.strptime(
+            "2020/05/01 23:00:00 JST", "ruby:%Y/%m/%d %H:%M:%S %Z", TOKYO));
+  }
+
+  // A time inside the timezone's daylight-saving gap is still as written: the input is read at
+  // UTC, not in `timezone`, which would move 02:30 to 03:30 (ruby reads local time, UTC in
+  // practice, and keeps it).
+  @Test
+  public void testStrptimeKeepsATimeInTheTimezonesDaylightSavingGap() {
+    assertEquals(
+        LocalDateTime.of(2020, 3, 8, 2, 30, 0),
+        RubyCompatibleTimeParser.strptime(
+            "2020-03-08 02:30:00", "%Y-%m-%d %H:%M:%S", "America/New_York"));
+  }
+
+  // A ruby: pattern's resolver tells an impossible date as a plain DateTimeException; it is a
+  // value error all the same, so a DateTimeParseException to the caller.
+  @Test
+  public void testStrptimeTellsAnImpossibleDateOfARubyPatternAsAValueError() {
+    assertThrows(
+        DateTimeParseException.class,
+        () ->
+            RubyCompatibleTimeParser.strptime(
+                "2021/02/29 23:00:00", "ruby:%Y/%m/%d %H:%M:%S", TOKYO));
   }
 
   @Test
@@ -120,6 +155,12 @@ public class TestRubyCompatibleTimeParser {
     assertEquals(may1, RubyCompatibleTimeParser.parseDate("2020/05/01 23:00:00", null, TOKYO));
     assertEquals(may1, RubyCompatibleTimeParser.parseDate("20200501T230000Z", null, TOKYO));
     assertEquals(may1, RubyCompatibleTimeParser.parseDate(" 2020-05-01 ", null, TOKYO));
+    assertEquals(may1, RubyCompatibleTimeParser.parseDate("20200501 23:00:00", null, TOKYO));
+
+    // Mixed separators are not a shape ruby reads.
+    assertThrows(
+        DateTimeParseException.class,
+        () -> RubyCompatibleTimeParser.parseDate("2020-05/01", null, TOKYO));
   }
 
   // A shape ruby's Time.parse reads that this port doesn't is read with timestamp_format, as

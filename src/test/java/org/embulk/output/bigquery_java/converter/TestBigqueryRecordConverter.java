@@ -374,10 +374,9 @@ public class TestBigqueryRecordConverter {
     assertEquals("2020-05-01", result.get("birth_date").asText());
   }
 
-  // convertTimestamp()'s contract (the reading itself is TestRubyCompatibleTimeParser's): null for
-  // a value
-  // to be left as it is, i.e. no timestamp_format to read a TIMESTAMP with, or a value the
-  // pattern doesn't read; a DATE needs no timestamp_format.
+  // convertTimestamp()'s contract (the reading itself is TestRubyCompatibleTimeParser's): null
+  // for a value to be left as it is, i.e. no timestamp_format to read a TIMESTAMP with, or a
+  // value the pattern doesn't read; a DATE needs no timestamp_format.
   @Test
   public void testConvertTimestamp() throws Exception {
     PluginTask task = createTask("Asia/Tokyo");

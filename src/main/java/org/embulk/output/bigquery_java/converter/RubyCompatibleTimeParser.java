@@ -7,32 +7,40 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.DateTimeParseException;
-import java.time.temporal.TemporalAccessor;
 import java.time.temporal.TemporalQueries;
+import java.util.Locale;
+import java.util.function.Function;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.embulk.output.bigquery_java.config.BigqueryColumnOptionType;
 import org.embulk.util.rubytime.RubyDateTimeFormatter;
 import org.embulk.util.rubytime.RubyTemporalQueries;
+import org.embulk.util.rubytime.RubyTimeZones;
 import org.embulk.util.timestamp.LegacyDateTimeZones;
 import org.embulk.util.timestamp.TimestampFormatter;
 
 // How ruby turns a string into a TIMESTAMP, DATETIME or DATE value (ValueConverterFactory's
 // string_converter): the wall clock of the input is kept as written, and the zone is only ever
 // swapped, never applied. See each method for the ruby expression it stands for.
+//
+// Two kinds of failure, told apart for the converters: a value the pattern doesn't read is a
+// DateTimeParseException, from strptime() and parseDate() alike; anything else thrown is about
+// the pattern or the timezone, i.e. the configuration, and is not one.
 final class RubyCompatibleTimeParser {
   private static final DateTimeFormatter TIMESTAMP_FORMAT =
       DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss.SSSSSS xxx");
   private static final DateTimeFormatter DATETIME_FORMAT =
       DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss.SSSSSS");
 
-  // The shapes of ruby's Time.parse that are supported for DATE (see parseDate()).
+  // The shapes of ruby's Time.parse that are supported for DATE (see parseDate()): the date,
+  // with the same separator twice, and whatever follows it ignored.
   private static final Pattern YEAR_FIRST =
-      Pattern.compile("(\\d{4})[-/](\\d{1,2})[-/](\\d{1,2})(?:[T\\s].*)?");
-  private static final Pattern COMPACT = Pattern.compile("(\\d{4})(\\d{2})(\\d{2})(?:T.*)?");
+      Pattern.compile("(\\d{4})([-/])(\\d{1,2})\\2(\\d{1,2})(?:[T\\s].*)?");
+  private static final Pattern COMPACT = Pattern.compile("(\\d{4})(\\d{2})(\\d{2})(?:[T\\s].*)?");
   private static final Pattern DAY_FIRST =
-      Pattern.compile("(\\d{1,2})[-/](\\d{1,2})[-/](\\d{4})(?:[T\\s].*)?");
+      Pattern.compile("(\\d{1,2})([-/])(\\d{1,2})\\2(\\d{4})(?:[T\\s].*)?");
 
   private RubyCompatibleTimeParser() {}
 
@@ -62,21 +70,29 @@ final class RubyCompatibleTimeParser {
   }
 
   // Time.strptime(val, pattern): the fields as written. An offset in the input (%z, %Z) is what
-  // it was parsed with, so the wall clock comes back as written; without one the wall clock is
-  // what `timezone` gives (ruby reads local time there, and drops the zone right after, so the
-  // choice only shows for a pattern with no wall clock of its own, such as %s).
-  //
-  // A value the pattern doesn't read is a DateTimeParseException; anything else thrown here is
-  // about the pattern or the timezone, i.e. the configuration, not the value.
+  // it was parsed with, so the wall clock comes back as written; without one the input is read
+  // at UTC and the wall clock read back there, so it is as written too, whatever `timezone` is
+  // (ruby reads local time there and drops the zone right after; the choice only shows for a
+  // pattern with no wall clock of its own, such as %s).
   static LocalDateTime strptime(String src, String pattern, String timezone) {
-    ZoneId defaultZone = zoneId(timezone);
-    Instant instant =
-        TimestampFormatter.builder(pattern, true)
-            .setDefaultZoneFromString(timezone)
-            .build()
-            .parse(src);
-    ZoneId parsedZone = zoneWrittenIn(src, pattern);
-    return instant.atZone(parsedZone != null ? parsedZone : defaultZone).toLocalDateTime();
+    // The configuration: a timezone embulk knows (ruby: zone_offset in the converter's
+    // initialize, whatever the type), and a pattern that builds. Thrown as what it is.
+    zoneId(timezone);
+    TimestampFormatter formatter =
+        TimestampFormatter.builder(pattern, true).setDefaultZoneOffset(ZoneOffset.UTC).build();
+    Function<String, ZoneId> zoneWrittenIn = zoneReader(pattern);
+
+    // The value: whatever is thrown from here on is about `src`.
+    try {
+      Instant instant = formatter.parse(src);
+      ZoneId zone = zoneWrittenIn.apply(src);
+      return instant.atZone(zone != null ? zone : ZoneOffset.UTC).toLocalDateTime();
+    } catch (DateTimeParseException e) {
+      throw e;
+    } catch (DateTimeException e) {
+      // A ruby: pattern's resolver tells an impossible date or zone as a plain DateTimeException.
+      throw new DateTimeParseException(e.getMessage(), src, 0, e);
+    }
   }
 
   // Time.parse(val).strftime("%Y-%m-%d"): the date as written, whatever the offset after it.
@@ -86,7 +102,7 @@ final class RubyCompatibleTimeParser {
     String s = src.trim();
     Matcher m = YEAR_FIRST.matcher(s);
     if (m.matches()) {
-      return date(src, m.group(1), m.group(2), m.group(3));
+      return date(src, m.group(1), m.group(3), m.group(4));
     }
     m = COMPACT.matcher(s);
     if (m.matches()) {
@@ -95,7 +111,7 @@ final class RubyCompatibleTimeParser {
     m = DAY_FIRST.matcher(s);
     if (m.matches()) {
       // ruby reads 01/05/2020 as the 1st of May, not January the 5th.
-      return date(src, m.group(3), m.group(2), m.group(1));
+      return date(src, m.group(4), m.group(3), m.group(1));
     }
     if (timestampFormat != null) {
       return strptime(src, timestampFormat, timezone).toLocalDate();
@@ -140,18 +156,34 @@ final class RubyCompatibleTimeParser {
     return zoneId;
   }
 
-  // The zone the input carries, or null when the pattern reads none.
-  private static ZoneId zoneWrittenIn(String src, String pattern) {
+  // Reads the zone the input carries, or null when the pattern reads none. A second look at the
+  // text with the same formatter and the same zone table embulk's parser used for this kind of
+  // pattern, so that the wall clock comes back exactly as written:
+  // - java: its DateTimeFormatter, case-insensitive as JavaTimestampFormatter builds it;
+  // - ruby: ruby's own zone table (RubyTimeZones, as RubyTimestampFormatter's resolver), where a
+  //   name it doesn't know is the parse's default, UTC;
+  // - no prefix: embulk's legacy table (PDT is -08:00 there, not ruby's -07:00), where a name it
+  //   doesn't know was rejected by the parse already.
+  private static Function<String, ZoneId> zoneReader(String pattern) {
     if (pattern.startsWith("java:")) {
-      TemporalAccessor parsed = DateTimeFormatter.ofPattern(pattern.substring(5)).parse(src);
-      return parsed.query(TemporalQueries.zone());
+      DateTimeFormatter formatter =
+          new DateTimeFormatterBuilder()
+              .parseCaseInsensitive()
+              .appendPattern(pattern.substring(5))
+              .toFormatter(Locale.ENGLISH);
+      return src -> formatter.parse(src).query(TemporalQueries.zone());
     }
-    String rubyPattern = pattern.startsWith("ruby:") ? pattern.substring(5) : pattern;
-    TemporalAccessor parsed = RubyDateTimeFormatter.ofPattern(rubyPattern).parseUnresolved(src);
-    String zone = parsed.query(RubyTemporalQueries.zone());
-    // The same table the parse above resolved this text with (embulk's legacy one, where PDT is
-    // -08:00, not ruby's), so that the wall clock comes back exactly as written. Null only for a
-    // name that table doesn't know, which the parse has already rejected.
-    return zone == null ? null : LegacyDateTimeZones.toZoneId(zone);
+    boolean rubyPrefixed = pattern.startsWith("ruby:");
+    RubyDateTimeFormatter formatter =
+        RubyDateTimeFormatter.ofPattern(rubyPrefixed ? pattern.substring(5) : pattern);
+    return src -> {
+      String zone = formatter.parseUnresolved(src).query(RubyTemporalQueries.zone());
+      if (zone == null) {
+        return null;
+      }
+      return rubyPrefixed
+          ? RubyTimeZones.toZoneOffset(zone, ZoneOffset.UTC)
+          : LegacyDateTimeZones.toZoneId(zone);
+    };
   }
 }

@@ -55,13 +55,12 @@ public class BigqueryStringConverter {
       case STRING:
         node.put(name, src);
         break;
-        // TIMESTAMP, DATETIME and DATE read the input as ruby does (see RubyCompatibleTimeParser):
-        // the wall
-        // clock as written, with an offset in the input swapped for `timezone` rather than applied.
       case TIMESTAMP:
       case DATETIME:
       case DATE:
         {
+          // Read as ruby does (see RubyCompatibleTimeParser): the wall clock as written, with
+          // an offset in the input swapped for `timezone` rather than applied.
           if (src == null) {
             node.putNull(name);
             break;
