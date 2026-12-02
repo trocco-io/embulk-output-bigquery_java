@@ -2,6 +2,7 @@ package org.embulk.output.bigquery_java.converter;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -12,6 +13,7 @@ import java.util.ArrayList;
 import java.util.List;
 import org.embulk.config.ConfigSource;
 import org.embulk.output.bigquery_java.BigqueryUtil;
+import org.embulk.output.bigquery_java.config.BigqueryColumnOptionType;
 import org.embulk.output.bigquery_java.config.BigqueryFieldOption;
 import org.embulk.output.bigquery_java.config.PluginTask;
 import org.embulk.util.config.ConfigMapper;
@@ -348,5 +350,83 @@ public class TestBigqueryRecordConverter {
 
     JsonNode result = BigqueryRecordConverter.convertRecordValue(data, fields, task);
     assertEquals("2020-05-01 12:00:00.000000 +09:00", result.get("created_at").asText());
+  }
+
+  // A nested field is read as ruby reads a string column (the same string_converter): the wall
+  // clock of an input with its own offset is kept and the offset swapped for the timezone.
+  @Test
+  public void testConvertTimestampField_keepsTheWallClockOfAnInputWithAnOffset() throws Exception {
+    PluginTask task = createTask("Asia/Tokyo");
+
+    ObjectNode data = OBJECT_MAPPER.createObjectNode();
+    data.put("created_at", "2020/05/01 23:00:00 +0000");
+    data.put("updated_at", "2020/05/01 23:00:00 +0000");
+    data.put("birth_date", "2020/05/01 23:00:00 +0000");
+
+    List<BigqueryFieldOption> fields = new ArrayList<>();
+    fields.add(createFieldOption("created_at", "TIMESTAMP", "%Y/%m/%d %H:%M:%S %z"));
+    fields.add(createFieldOption("updated_at", "DATETIME", "%Y/%m/%d %H:%M:%S %z"));
+    fields.add(createFieldOption("birth_date", "DATE", "%Y/%m/%d %H:%M:%S %z"));
+
+    JsonNode result = BigqueryRecordConverter.convertRecordValue(data, fields, task);
+    assertEquals("2020-05-01 23:00:00.000000 +09:00", result.get("created_at").asText());
+    assertEquals("2020-05-01 23:00:00.000000", result.get("updated_at").asText());
+    assertEquals("2020-05-01", result.get("birth_date").asText());
+  }
+
+  // convertTimestamp()'s contract (the reading itself is TestRubyCompatibleTimeParser's): null for
+  // a value
+  // to be left as it is, i.e. no timestamp_format to read a TIMESTAMP with, or a value the
+  // pattern doesn't read; a DATE needs no timestamp_format.
+  @Test
+  public void testConvertTimestamp() throws Exception {
+    PluginTask task = createTask("Asia/Tokyo");
+    BigqueryFieldOption withFormat = createFieldOption("f", "TIMESTAMP", "%Y/%m/%d %H:%M:%S %z");
+    BigqueryFieldOption withoutFormat = createFieldOption("f", "TIMESTAMP");
+
+    assertNull(
+        BigqueryRecordConverter.convertTimestamp(
+            "2020/05/01 23:00:00 +0000", withoutFormat, task, BigqueryColumnOptionType.TIMESTAMP));
+    assertNull(
+        BigqueryRecordConverter.convertTimestamp(
+            "not a time", withFormat, task, BigqueryColumnOptionType.TIMESTAMP));
+    assertEquals(
+        "2020-05-01",
+        BigqueryRecordConverter.convertTimestamp(
+            "2020-05-01", withoutFormat, task, BigqueryColumnOptionType.DATE));
+  }
+
+  // A timezone embulk doesn't know is a configuration error: it goes up as it is, instead of the
+  // value being kept as if it just couldn't be read.
+  @Test
+  public void testConvertTimestamp_failsOnAnUnknownTimezoneAsAConfigurationError()
+      throws Exception {
+    PluginTask task = createTask("Asia/Tokyoo");
+    BigqueryFieldOption field = createFieldOption("f", "TIMESTAMP", "%Y/%m/%d %H:%M:%S");
+
+    IllegalArgumentException e =
+        assertThrows(
+            IllegalArgumentException.class,
+            () ->
+                BigqueryRecordConverter.convertTimestamp(
+                    "2020/05/01 23:00:00", field, task, BigqueryColumnOptionType.TIMESTAMP));
+    assertTrue(e.getMessage(), e.getMessage().contains("Asia/Tokyoo"));
+  }
+
+  // As ruby, a DATE is read with Time.parse whether or not timestamp_format is set.
+  @Test
+  public void testConvertDateField_readsTheDateWithoutTimestampFormat() throws Exception {
+    PluginTask task = createTask();
+    ObjectNode data = OBJECT_MAPPER.createObjectNode();
+    data.put("birth_date", "2020/05/01");
+    data.put("other_date", "01/05/2020");
+
+    List<BigqueryFieldOption> fields = new ArrayList<>();
+    fields.add(createFieldOption("birth_date", "DATE"));
+    fields.add(createFieldOption("other_date", "DATE", "%Y-%m-%d"));
+
+    JsonNode result = BigqueryRecordConverter.convertRecordValue(data, fields, task);
+    assertEquals("2020-05-01", result.get("birth_date").asText());
+    assertEquals("2020-05-01", result.get("other_date").asText());
   }
 }

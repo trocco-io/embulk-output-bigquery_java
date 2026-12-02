@@ -270,6 +270,16 @@ Column options are used to aid guessing BigQuery schema, or to define conversion
   - **fields (x) **: Describes the nested schema fields if the type property is set to RECORD. Please note that this is **required** for `RECORD` column.
   - **timestamp_format**: timestamp format to convert into/from `timestamp` (string, default is `default_timestamp_format`)
   - **timezone**: timezone to convert into/from `timestamp`, `date` (string, default is `default_timezone`).
+  - A `string` column converted to `TIMESTAMP`, `DATETIME` or `DATE` is read as the ruby plugin reads it:
+    - The date and time are taken as written.
+    - An offset in the input (`%z`, `%Z`) is replaced by `timezone`, not converted into it.
+    - For example, `2020/05/01 23:00:00 +0000` with `timezone: Asia/Tokyo` becomes `2020-05-01 23:00:00.000000 +09:00` as `TIMESTAMP`.
+    - The same input becomes `2020-05-01` as `DATE`.
+    - A `DATE` does not use `timestamp_format`.
+    - It is read as `%Y-%m-%d`, `%Y/%m/%d`, `%Y%m%d` or `%d/%m/%Y`, with any time after it ignored.
+    - Only a shape none of these matches is read with `timestamp_format`.
+    - So `01/05/2020` is the 1st of May even with `timestamp_format: %m/%d/%Y`, as in the ruby plugin.
+    - And `12/25/2020` is an error, as in the ruby plugin.
   - **description**: Description for BigQuery field
   - **scale**: optional, [scale](https://cloud.google.com/bigquery/docs/reference/standard-sql/data-types?hl=ja#decimal_types) for numeric column (long, default is 9).
 - **default_timestamp_format**: default timestamp format for column_options (string, default is "%Y-%m-%d %H:%M:%S.%6N")

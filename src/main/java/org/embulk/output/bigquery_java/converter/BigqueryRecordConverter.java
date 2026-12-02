@@ -3,17 +3,17 @@ package org.embulk.output.bigquery_java.converter;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.time.format.DateTimeParseException;
 import java.util.List;
 import org.embulk.output.bigquery_java.BigqueryUtil;
+import org.embulk.output.bigquery_java.config.BigqueryColumnOptionType;
 import org.embulk.output.bigquery_java.config.BigqueryFieldOption;
 import org.embulk.output.bigquery_java.config.PluginTask;
 import org.embulk.output.bigquery_java.exception.BigqueryNotSupportedTypeException;
 import org.embulk.output.bigquery_java.exception.BigqueryTypeCastException;
-import org.embulk.util.timestamp.TimestampFormatter;
 
 public class BigqueryRecordConverter {
 
-  @SuppressWarnings("deprecation")
   public static JsonNode convertRecordValue(
       JsonNode data, List<BigqueryFieldOption> fields, PluginTask task) {
     if (data == null || data.isNull()) {
@@ -50,7 +50,6 @@ public class BigqueryRecordConverter {
     return result;
   }
 
-  @SuppressWarnings("deprecation")
   public static JsonNode convertFieldValue(
       JsonNode value, BigqueryFieldOption field, PluginTask task) {
     if (value == null || value.isNull()) {
@@ -70,11 +69,14 @@ public class BigqueryRecordConverter {
       case "FLOAT":
         return convertToFloat(value);
       case "TIMESTAMP":
-        return convertTimestamp(value, field, task, "%Y-%m-%d %H:%M:%S.%6N %:z");
       case "DATETIME":
-        return convertTimestamp(value, field, task, "%Y-%m-%d %H:%M:%S.%6N");
       case "DATE":
-        return convertTimestamp(value, field, task, "%Y-%m-%d");
+        String converted =
+            convertTimestamp(value.asText(), field, task, BigqueryColumnOptionType.valueOf(type));
+        if (converted == null) {
+          return value;
+        }
+        return BigqueryUtil.getObjectMapper().getNodeFactory().textNode(converted);
       case "RECORD":
         if (field.getFields().isPresent()) {
           return convertRecordValue(value, field.getFields().get(), task);
@@ -125,33 +127,20 @@ public class BigqueryRecordConverter {
     }
   }
 
-  @SuppressWarnings("deprecation")
-  private static JsonNode convertTimestamp(
-      JsonNode value, BigqueryFieldOption field, PluginTask task, String outputFormat) {
-    String src = value.asText();
-    String pattern;
-    String timezone;
-
-    if (field.getTimestampFormat().isPresent()) {
-      pattern = field.getTimestampFormat().get();
-      timezone = field.getTimezone().orElse(task.getDefaultTimezone());
-    } else {
-      // Users must care of BQ format by themselves with no timestamp_format
-      return value;
-    }
-
+  // The same reading as BigqueryStringConverter's TIMESTAMP / DATETIME / DATE: ruby converts a
+  // nested field with the same string_converter. Null when the value is to be left as it is: no
+  // timestamp_format to read it with, or a value the pattern doesn't read (ruby raises there;
+  // this keeps the value, as before).
+  static String convertTimestamp(
+      String src, BigqueryFieldOption field, PluginTask task, BigqueryColumnOptionType type) {
+    String timezone = field.getTimezone().orElse(task.getDefaultTimezone());
+    String pattern = field.getTimestampFormat().orElse(null);
     try {
-      TimestampFormatter parser =
-          TimestampFormatter.builder(pattern, true).setDefaultZoneFromString(timezone).build();
-      org.embulk.spi.time.Timestamp ts = org.embulk.spi.time.Timestamp.ofInstant(parser.parse(src));
-      TimestampFormatter formatter =
-          TimestampFormatter.builder(outputFormat, true).setDefaultZoneFromString(timezone).build();
-      return BigqueryUtil.getObjectMapper()
-          .getNodeFactory()
-          .textNode(formatter.format(ts.getInstant()));
-    } catch (Exception e) {
-      // Fall back to original value if parsing fails (consistent with Ruby version)
-      return value;
+      return RubyCompatibleTimeParser.convert(src, type, pattern, timezone);
+    } catch (DateTimeParseException e) {
+      // A value the pattern doesn't read. Anything else is about the pattern or the timezone,
+      // and goes up as the configuration error it is.
+      return null;
     }
   }
 }
