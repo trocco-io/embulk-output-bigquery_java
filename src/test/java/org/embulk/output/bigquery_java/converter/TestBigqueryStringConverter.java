@@ -210,6 +210,35 @@ public class TestBigqueryStringConverter {
     assertTrue(e.getMessage(), e.getMessage().contains("Asia/Tokyoo"));
   }
 
+  // A nested time value the pattern doesn't read fails the whole RECORD, naming the record as
+  // ruby's RECORD converter does, with the field's own message after it.
+  @Test
+  public void testConvertStringToRecord_rejectsANestedTimeValueThePatternDoesNotRead() {
+    ObjectNode node = BigqueryUtil.getObjectMapper().createObjectNode();
+    config = loadYamlResource(embulk, "base.yml");
+    ConfigSource field = embulk.newConfig();
+    field.set("name", "ts");
+    field.set("type", "TIMESTAMP");
+    field.set("timestamp_format", "%Y/%m/%d %H:%M:%S");
+    ConfigSource configSource = embulk.newConfig();
+    configSource.set("name", "key");
+    configSource.set("type", "RECORD");
+    configSource.set("fields", java.util.Collections.singletonList(field));
+    BigqueryColumnOption columnOption = CONFIG_MAPPER.map(configSource, BigqueryColumnOption.class);
+    PluginTask task = CONFIG_MAPPER.map(config, PluginTask.class);
+    String src = "{\"ts\":\"not a time\"}";
+
+    BigqueryTypeCastException e =
+        assertThrows(
+            BigqueryTypeCastException.class,
+            () ->
+                BigqueryStringConverter.convertAndSet(
+                    node, "key", src, BigqueryColumnOptionType.RECORD, columnOption, task));
+    assertTrue(e.getMessage(), e.getMessage().startsWith(src + " cannot be converted to RECORD"));
+    assertTrue(
+        e.getMessage(), e.getMessage().contains("not a time cannot be converted to TIMESTAMP"));
+  }
+
   // ruby: with_typecast_error, for each of the three types.
   @Test
   public void testConvertStringToTimeTypes_rejectAValueThePatternDoesNotRead() {

@@ -128,9 +128,10 @@ public class BigqueryRecordConverter {
   }
 
   // The same reading as BigqueryStringConverter's TIMESTAMP / DATETIME / DATE: ruby converts a
-  // nested field with the same string_converter. Null when the value is to be left as it is: no
-  // timestamp_format to read it with, or a value the pattern doesn't read (ruby raises there;
-  // this keeps the value, as before).
+  // nested field with the same string_converter. Null when the value is to be left as it is, a
+  // TIMESTAMP or DATETIME with no timestamp_format to read it with. A value the pattern doesn't
+  // read is a BigqueryTypeCastException, as for the other nested types (ruby: with_typecast_error
+  // in the field's converter, which the RECORD's own one then reports for the whole record).
   static String convertTimestamp(
       String src, BigqueryFieldOption field, PluginTask task, BigqueryColumnOptionType type) {
     String timezone = field.getTimezone().orElse(task.getDefaultTimezone());
@@ -138,9 +139,10 @@ public class BigqueryRecordConverter {
     try {
       return RubyCompatibleTimeParser.convert(src, type, pattern, timezone);
     } catch (DateTimeParseException e) {
-      // A value the pattern doesn't read. Anything else is about the pattern or the timezone,
-      // and goes up as the configuration error it is.
-      return null;
+      // Anything else is about the pattern or the timezone, and goes up as the configuration
+      // error it is.
+      throw new BigqueryTypeCastException(
+          String.format("%s cannot be converted to %s: %s", src, type, e.getMessage()));
     }
   }
 }

@@ -16,6 +16,7 @@ import org.embulk.output.bigquery_java.BigqueryUtil;
 import org.embulk.output.bigquery_java.config.BigqueryColumnOptionType;
 import org.embulk.output.bigquery_java.config.BigqueryFieldOption;
 import org.embulk.output.bigquery_java.config.PluginTask;
+import org.embulk.output.bigquery_java.exception.BigqueryTypeCastException;
 import org.embulk.util.config.ConfigMapper;
 import org.embulk.util.config.ConfigMapperFactory;
 import org.embulk.util.config.units.LocalFile;
@@ -375,8 +376,9 @@ public class TestBigqueryRecordConverter {
   }
 
   // convertTimestamp()'s contract (the reading itself is TestRubyCompatibleTimeParser's): null
-  // for a value to be left as it is, i.e. no timestamp_format to read a TIMESTAMP with, or a
-  // value the pattern doesn't read; a DATE needs no timestamp_format.
+  // for a value to be left as it is, i.e. no timestamp_format to read a TIMESTAMP with; a DATE
+  // needs no timestamp_format; a value the pattern doesn't read is a BigqueryTypeCastException,
+  // as for the other nested types.
   @Test
   public void testConvertTimestamp() throws Exception {
     PluginTask task = createTask("Asia/Tokyo");
@@ -386,13 +388,37 @@ public class TestBigqueryRecordConverter {
     assertNull(
         BigqueryRecordConverter.convertTimestamp(
             "2020/05/01 23:00:00 +0000", withoutFormat, task, BigqueryColumnOptionType.TIMESTAMP));
-    assertNull(
-        BigqueryRecordConverter.convertTimestamp(
-            "not a time", withFormat, task, BigqueryColumnOptionType.TIMESTAMP));
     assertEquals(
         "2020-05-01",
         BigqueryRecordConverter.convertTimestamp(
             "2020-05-01", withoutFormat, task, BigqueryColumnOptionType.DATE));
+
+    BigqueryTypeCastException e =
+        assertThrows(
+            BigqueryTypeCastException.class,
+            () ->
+                BigqueryRecordConverter.convertTimestamp(
+                    "not a time", withFormat, task, BigqueryColumnOptionType.TIMESTAMP));
+    assertTrue(
+        e.getMessage(), e.getMessage().startsWith("not a time cannot be converted to TIMESTAMP"));
+  }
+
+  // Through the record: ruby's RECORD converter raises for the whole record when a field's
+  // converter does, and so does convertRecordValue(), instead of keeping the value for BigQuery
+  // to reject at load time.
+  @Test
+  public void testConvertRecordValue_rejectsANestedTimeValueThePatternDoesNotRead()
+      throws Exception {
+    PluginTask task = createTask();
+    ObjectNode data = OBJECT_MAPPER.createObjectNode();
+    data.put("created_at", "not a time");
+
+    List<BigqueryFieldOption> fields = new ArrayList<>();
+    fields.add(createFieldOption("created_at", "TIMESTAMP", "%Y/%m/%d %H:%M:%S"));
+
+    assertThrows(
+        BigqueryTypeCastException.class,
+        () -> BigqueryRecordConverter.convertRecordValue(data, fields, task));
   }
 
   // A timezone embulk doesn't know is a configuration error: it goes up as it is, instead of the
