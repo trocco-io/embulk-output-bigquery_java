@@ -6,7 +6,7 @@ import org.embulk.util.config.Config;
 import org.embulk.util.config.ConfigDefault;
 import org.embulk.util.config.Task;
 
-public interface BigqueryFieldOption extends Task {
+public interface BigqueryFieldOption extends Task, DescribedOption {
 
   @Config("name")
   String getName();
@@ -23,8 +23,8 @@ public interface BigqueryFieldOption extends Task {
   Optional<String> getTimestampFormat();
 
   @Config("timezone")
-  @ConfigDefault("\"UTC\"")
-  String getTimezone();
+  @ConfigDefault("null")
+  Optional<String> getTimezone();
 
   @Config("description")
   @ConfigDefault("null")

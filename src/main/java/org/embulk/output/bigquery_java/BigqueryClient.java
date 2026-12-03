@@ -1,6 +1,9 @@
 package org.embulk.output.bigquery_java;
 
+import com.google.api.gax.retrying.RetrySettings;
 import com.google.api.services.bigquery.BigqueryScopes;
+import com.google.cloud.ServiceOptions;
+import com.google.cloud.TransportOptions;
 import com.google.cloud.bigquery.BigQuery;
 import com.google.cloud.bigquery.BigQueryException;
 import com.google.cloud.bigquery.BigQueryOptions;
@@ -29,10 +32,13 @@ import com.google.cloud.bigquery.TableInfo;
 import com.google.cloud.bigquery.TableResult;
 import com.google.cloud.bigquery.TimePartitioning;
 import com.google.cloud.bigquery.WriteChannelConfiguration;
+import com.google.cloud.http.HttpTransportOptions;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.io.OutputStream;
-import java.nio.channels.Channels;
+import java.io.InputStream;
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
+import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -47,13 +53,17 @@ import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
 import org.embulk.config.ConfigException;
 import org.embulk.output.bigquery_java.config.BigqueryColumnOption;
+import org.embulk.output.bigquery_java.config.BigqueryConfigResolver;
 import org.embulk.output.bigquery_java.config.BigqueryFieldOption;
 import org.embulk.output.bigquery_java.config.BigqueryTimePartitioning;
+import org.embulk.output.bigquery_java.config.DescribedOption;
 import org.embulk.output.bigquery_java.config.PluginTask;
 import org.embulk.output.bigquery_java.exception.BigqueryBackendException;
 import org.embulk.output.bigquery_java.exception.BigqueryException;
 import org.embulk.output.bigquery_java.exception.BigqueryInternalException;
 import org.embulk.output.bigquery_java.exception.BigqueryRateLimitExceededException;
+import org.embulk.output.bigquery_java.exception.BigqueryUploadException;
+import org.embulk.output.bigquery_java.testhost.TestHostBigQueryOptions;
 import org.embulk.spi.Column;
 import org.embulk.spi.Schema;
 import org.embulk.spi.type.BooleanType;
@@ -70,6 +80,7 @@ import org.json.JSONObject;
 import org.json.JSONTokener;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.threeten.bp.Duration;
 
 public class BigqueryClient {
   private final Logger logger = LoggerFactory.getLogger(BigqueryClient.class);
@@ -79,6 +90,8 @@ public class BigqueryClient {
   public final String destinationDataset; // FIXME: should be private
   private final String location;
   private final String locationForLog;
+  private String jobLocation; // resolved by jobLocation(), null being an answer of its own
+  private boolean jobLocationResolved;
   private final PluginTask task;
   private final Schema schema;
   private final List<BigqueryColumnOption> columnOptions;
@@ -106,8 +119,24 @@ public class BigqueryClient {
   }
 
   public static boolean isNeedUpdateTable(PluginTask task) {
+    return needRetainColumnAttributes(task) || hasDescription(task.getColumnOptions());
+  }
+
+  private static boolean needRetainColumnAttributes(PluginTask task) {
     return task.getMode().equals("replace")
         && (task.getRetainColumnDescriptions() || task.getRetainColumnPolicyTags());
+  }
+
+  // Whether any of `options` (column options, or the field options nested under one), or any
+  // field nested under those at any depth, has a description.
+  private static boolean hasDescription(
+      Optional<? extends List<? extends DescribedOption>> options) {
+    return options
+        .map(
+            list ->
+                list.stream()
+                    .anyMatch(o -> o.getDescription().isPresent() || hasDescription(o.getFields())))
+        .orElse(false);
   }
 
   public FieldList storeCachedSrcFieldsIfNeed() {
@@ -141,11 +170,63 @@ public class BigqueryClient {
   }
 
   private BigQuery getBigQueryService() throws IOException {
-    return BigQueryOptions.newBuilder()
-        .setCredentials(new Auth(task).getCredentials(BigqueryScopes.BIGQUERY))
+    return (TestHostBigQueryOptions.isEnabled(task)
+            ? TestHostBigQueryOptions.builder(task)
+            : BigQueryOptions.newBuilder()
+                .setCredentials(new Auth(task).getCredentials(BigqueryScopes.BIGQUERY)))
+        .setRetrySettings(buildRetrySettings(task))
+        .setTransportOptions(buildTransportOptions(task))
         .setProjectId(project)
+        // For jobs.get / jobs.cancel / getQueryResults only; see jobIdWithLocation().
+        .setLocation(location)
         .build()
         .getService();
+  }
+
+  static RetrySettings buildRetrySettings(PluginTask task) {
+    return ServiceOptions.getDefaultRetrySettings()
+        .toBuilder()
+        // +1: task.getRetries() means "number of retries", matching
+        // RetryExecutor#withRetryLimit usage elsewhere in this class, while
+        // RetrySettings#setMaxAttempts counts total attempts.
+        .setMaxAttempts(task.getRetries() + 1)
+        .setInitialRetryDelay(Duration.ofSeconds(task.getRetryInitialDelaySec()))
+        .setMaxRetryDelay(Duration.ofSeconds(task.getRetryMaxDelaySec()))
+        .setRetryDelayMultiplier(task.getRetryDelayMultiplier())
+        // gax would otherwise draw each delay from [0, delay], halving the expected wait. Ruby's
+        // client library randomizes around the nominal value (0.5x to 1.5x) instead, so applying
+        // the delays as configured keeps java inside ruby's range.
+        .setJittered(false)
+        .setTotalTimeout(Duration.ofSeconds(task.getRetryTotalTimeoutSec()))
+        .build();
+  }
+
+  // Ranges are checked up front by BigqueryConfigValidator#validateTimeouts, so the int
+  // millisecond conversions here can't overflow.
+  static TransportOptions buildTransportOptions(PluginTask task) {
+    return HttpTransportOptions.newBuilder()
+        .setConnectTimeout(task.getOpenTimeoutSec() * 1000)
+        .setReadTimeout((int) (BigqueryConfigResolver.effectiveReadTimeoutSec(task) * 1000))
+        .build();
+  }
+
+  // Backs load()/copy()/runQuery()/executeQuery()'s job-level retry (a fresh job resubmission
+  // after a completed-but-errored job), separate from the gax RetrySettings above.
+  private RetryExecutor buildJobRetryExecutor() {
+    return RetryExecutor.builder()
+        .withRetryLimit(task.getRetries())
+        .withInitialRetryWaitMillis(task.getJobRetryInitialWaitSec() * 1000)
+        .withMaxRetryWaitMillis(task.getJobRetryMaxWaitSec() * 1000)
+        .build();
+  }
+
+  // For upload(), whose retries are immediate like ruby's; see there and shouldResendUpload().
+  private RetryExecutor buildUploadRetryExecutor() {
+    return RetryExecutor.builder()
+        .withRetryLimit(task.getRetries())
+        .withInitialRetryWaitMillis(0)
+        .withMaxRetryWaitMillis(0)
+        .build();
   }
 
   public Dataset createDataset() {
@@ -178,6 +259,36 @@ public class BigqueryClient {
 
   public Job getJob(JobId jobId) {
     return bigquery.getJob(jobId);
+  }
+
+  // The id of a job this client creates, carrying the configured location as ruby puts
+  // `location` into the job_reference of every job it inserts. BigQueryOptions.setLocation()
+  // does not cover this: google-cloud-bigquery 2.14.0 applies the options-level location in
+  // jobs.get, jobs.cancel and getQueryResults only, never in create(JobInfo) (which is also what
+  // query() and the resumable upload insert through).
+  private JobId jobIdWithLocation(String jobId) {
+    JobId.Builder builder = JobId.newBuilder().setJob(jobId);
+    if (location != null) {
+      builder.setLocation(location);
+    }
+    return builder.build();
+  }
+
+  // Where this client's jobs run: `location` if configured, else the destination dataset's,
+  // asked for once (so this can throw). jobs.get on a job id this plugin made up needs it outside
+  // the US and EU multi-regions, or answers 404 for a job that exists; ruby's wait_load likewise
+  // falls back to the job reference's location.
+  private String jobLocation() {
+    if (!jobLocationResolved) {
+      if (location != null) {
+        jobLocation = location;
+      } else {
+        Dataset dataset = getDataset();
+        jobLocation = dataset == null ? null : dataset.getLocation();
+      }
+      jobLocationResolved = true;
+    }
+    return jobLocation;
   }
 
   public Table getTable(String table) {
@@ -230,6 +341,14 @@ public class BigqueryClient {
 
   public void updateTableIfNeed() {
     Table table = this.getTable(task.getTable());
+    if (table == null) {
+      // getTable() maps a 404 to null. The table was there to load into, so this is reported
+      // rather than dereferenced.
+      throw new BigqueryException(
+          String.format(
+              "failed to update table %s:%s.%s: it does not exist",
+              destinationProject, destinationDataset, task.getTable()));
+    }
     com.google.cloud.bigquery.Schema schema = table.getDefinition().getSchema();
     if (schema == null) {
       return;
@@ -259,32 +378,92 @@ public class BigqueryClient {
 
   public static com.google.cloud.bigquery.Schema buildPatchSchema(
       PluginTask task, FieldList currentFields, FieldList dstFields) {
-    if (!isNeedUpdateTable(task) || dstFields == null) {
+    if (!isNeedUpdateTable(task)) {
+      return null;
+    }
+    // Nothing to apply and nothing to copy from: no patch, rather than one that changes nothing.
+    if (dstFields == null && !hasDescription(task.getColumnOptions())) {
       return null;
     }
 
+    // dstFields (the previous table's schema) is only needed for the retain-from-previous-table
+    // copy, which only ever applies in mode:replace. It can be null here (e.g. the destination
+    // table didn't exist yet when storeCachedSrcFieldsIfNeed() ran), in which case
+    // column_options[].description can still be applied below.
     List<Field> updatedFields = new ArrayList<>();
     for (Field field : currentFields) {
-      Field.Builder fieldBuilder = field.toBuilder();
-      dstFields.stream()
-          .filter(x -> x.getName().equals(field.getName()))
-          .findFirst()
-          .ifPresent(
-              srcField -> {
-                if (task.getRetainColumnDescriptions()) {
-                  fieldBuilder.setDescription(srcField.getDescription());
-                }
-                if (task.getRetainColumnPolicyTags()) {
-                  fieldBuilder.setPolicyTags(srcField.getPolicyTags());
-                }
-              });
-      task.getColumnOptions()
-          .flatMap(columnOptions -> BigqueryUtil.findColumnOption(field.getName(), columnOptions))
-          .flatMap(BigqueryColumnOption::getDescription)
-          .ifPresent(fieldBuilder::setDescription);
-      updatedFields.add(fieldBuilder.build());
+      Field srcField =
+          dstFields == null
+              ? null
+              : dstFields.stream()
+                  .filter(x -> x.getName().equals(field.getName()))
+                  .findFirst()
+                  .orElse(null);
+      Optional<BigqueryColumnOption> columnOption =
+          task.getColumnOptions()
+              .flatMap(
+                  columnOptions -> BigqueryUtil.findColumnOption(field.getName(), columnOptions));
+      updatedFields.add(patchField(field, srcField, task, columnOption.orElse(null)));
     }
     return com.google.cloud.bigquery.Schema.of(updatedFields);
+  }
+
+  // Patches a single field, recursing into RECORD sub-fields so that both the
+  // retain-from-previous-table copy and column_options[].fields[].description apply at any
+  // nesting depth, matching hasDescription()'s recursion (used by
+  // isNeedUpdateTable() above). `option` is the field's column_options[] entry (or fields[]
+  // entry, below the top level), null when it has none.
+  private static Field patchField(
+      Field field, Field srcField, PluginTask task, DescribedOption option) {
+    Field.Builder fieldBuilder = field.toBuilder();
+    // Only what the previous table had is carried over, as ruby does (`if src_field.description`):
+    // where it had none, whatever the loaded table carries (from a template table, say) stays.
+    if (needRetainColumnAttributes(task) && srcField != null) {
+      if (task.getRetainColumnDescriptions() && srcField.getDescription() != null) {
+        fieldBuilder.setDescription(srcField.getDescription());
+      }
+      if (task.getRetainColumnPolicyTags() && srcField.getPolicyTags() != null) {
+        fieldBuilder.setPolicyTags(srcField.getPolicyTags());
+      }
+    }
+    // column_options[].description is applied regardless of mode or the retain_column_*
+    // flags, unlike the retain-from-previous-table copy above which only makes sense for
+    // mode:replace.
+    if (option != null && option.getDescription().isPresent()) {
+      fieldBuilder.setDescription(option.getDescription().get());
+    }
+
+    // A RECORD always has at least one sub-field: the library refuses to build one without
+    // (Field.Builder#setType, which fromPb() goes through as well), so an empty list needs no
+    // guard here.
+    if (field.getSubFields() != null) {
+      FieldList srcSubFields = srcField == null ? null : srcField.getSubFields();
+      List<BigqueryFieldOption> nestedFieldOptions =
+          option == null ? null : option.getFields().orElse(null);
+      List<Field> patchedSubFields = new ArrayList<>();
+      for (Field subField : field.getSubFields()) {
+        Field matchingSrcSubField =
+            srcSubFields == null
+                ? null
+                : srcSubFields.stream()
+                    .filter(x -> x.getName().equals(subField.getName()))
+                    .findFirst()
+                    .orElse(null);
+        BigqueryFieldOption subFieldOption =
+            nestedFieldOptions == null
+                ? null
+                : findFieldOption(subField.getName(), nestedFieldOptions).orElse(null);
+        patchedSubFields.add(patchField(subField, matchingSrcSubField, task, subFieldOption));
+      }
+      fieldBuilder.setType(field.getType(), FieldList.of(patchedSubFields));
+    }
+
+    return fieldBuilder.build();
+  }
+
+  private static Optional<BigqueryFieldOption> findFieldOption(
+      String fieldName, List<BigqueryFieldOption> fieldOptions) {
+    return fieldOptions.stream().filter(f -> f.getName().equals(fieldName)).findFirst();
   }
 
   public TimePartitioning buildTimePartitioning(BigqueryTimePartitioning bigqueryTimePartitioning) {
@@ -320,16 +499,10 @@ public class BigqueryClient {
   public JobStatistics.LoadStatistics load(
       Path loadFile, String table, JobInfo.WriteDisposition writeDisposition)
       throws BigqueryException {
-    int retries = task.getRetries();
-
     try {
       // https://cloud.google.com/bigquery/quotas#standard_tables
       // Maximum rate of table metadata update operations — 5 operations every 10 seconds per table
-      return RetryExecutor.builder()
-          .withRetryLimit(retries)
-          .withInitialRetryWaitMillis(2 * 1000)
-          .withMaxRetryWaitMillis(10 * 1000)
-          .build()
+      return buildJobRetryExecutor()
           .runInterruptible(
               new Retryable<JobStatistics.LoadStatistics>() {
                 @Override
@@ -350,7 +523,11 @@ public class BigqueryClient {
                     logger.info(
                         "embulk-output-bigquery: Load job starting... {} does not exist, skipped",
                         loadFile);
-                    // TODO: should throw error?
+                    // As ruby, whose load returns nil here: the transaction report counts this
+                    // as 0 rows, so the rows the file held show up in num_rejected_rows, and
+                    // abort_on_error (unless set, on when max_bad_records is 0) fails the run
+                    // on the mismatch. Without it the run goes on without those rows, as in
+                    // ruby.
                     return null;
                   }
 
@@ -363,16 +540,7 @@ public class BigqueryClient {
                           .setIgnoreUnknownValues(task.getIgnoreUnknownValues())
                           .setSchema(buildSchema(schema, columnOptions))
                           .build();
-                  TableDataWriteChannel writer =
-                      bigquery.writer(JobId.of(jobId), writeChannelConfiguration);
-
-                  try (OutputStream stream = Channels.newOutputStream(writer)) {
-                    Files.copy(loadFile, stream);
-                  } catch (IOException e) {
-                    logger.info(e.getMessage());
-                  }
-
-                  Job job = writer.getJob();
+                  Job job = upload(loadFile, table, jobId, writeChannelConfiguration);
                   return (JobStatistics.LoadStatistics) waitForLoad(job);
                 }
 
@@ -391,7 +559,7 @@ public class BigqueryClient {
                       String.format(
                           "embulk-output-bigquery: Load job failed. Retrying %d/%d after %d seconds. Message: %s",
                           retryCount, retryLimit, retryWait / 1000, exception.getMessage());
-                  if (retryCount % retries == 0) {
+                  if (retryCount % task.getRetries() == 0) {
                     logger.warn(message, exception);
                   } else {
                     logger.warn(message);
@@ -416,6 +584,347 @@ public class BigqueryClient {
     }
   }
 
+  // Mirrors ruby's with_network_retry, which sits inside with_job_retry: the job id is fixed for
+  // the whole upload, so a retry re-sends the file under the same id (as a new resumable session)
+  // instead of creating a second job, and retries are immediate. A job that ran and failed is
+  // retried by the caller with a new job id, like ruby's with_job_retry.
+  private Job upload(
+      Path loadFile,
+      String table,
+      String jobId,
+      WriteChannelConfiguration writeChannelConfiguration) {
+    // Set when an attempt ends in a way that could have lost the answer that creates the job, so
+    // that the last attempt failing some other way doesn't hide what an earlier one may have
+    // left behind. Only ever written from this thread, inside runInterruptible().
+    boolean[] anAttemptMayHaveLeftAJob = {false};
+    try {
+      return buildUploadRetryExecutor()
+          .runInterruptible(
+              new Retryable<Job>() {
+                @Override
+                public Job call() {
+                  return uploadOnce(loadFile, table, jobId, writeChannelConfiguration);
+                }
+
+                @Override
+                public boolean isRetryableException(Exception exception) {
+                  return exception instanceof BigqueryUploadException;
+                }
+
+                @Override
+                public void onRetry(
+                    Exception exception, int retryCount, int retryLimit, int retryWait) {
+                  // Reached only for a BigqueryUploadException, which is a lost answer by
+                  // definition (shouldResendUpload()).
+                  anAttemptMayHaveLeftAJob[0] = true;
+                  logger.warn(
+                      "embulk-output-bigquery: retry #{}, {}", retryCount, exception.getMessage());
+                }
+
+                // Reached both when the retries are used up and for a failure that is not
+                // retryable at all; only the former gets the "exhausted" line.
+                @Override
+                public void onGiveup(Exception firstException, Exception lastException)
+                    throws RetryGiveupException {
+                  if (lastException instanceof BigqueryUploadException) {
+                    logger.error(
+                        "embulk-output-bigquery: retry exhausted #{}, {}",
+                        task.getRetries(),
+                        lastException.getMessage());
+                  }
+                  // RetryExecutor would wrap the first failure; the last one is the one to report
+                  // (e.g. a 4xx after a 5xx).
+                  throw new RetryGiveupException(lastException);
+                }
+              });
+    } catch (RetryGiveupException ex) {
+      // Whatever re-sending there was to do is done and no 409 came of it (uploadOnce() returns
+      // the job when one does): ask whether the job is there rather than fail on a guess.
+      if (mayHaveLeftAJob(ex.getCause(), anAttemptMayHaveLeftAJob[0])) {
+        Job existing = jobLeftByAFailedUpload(jobId, loadFile, table);
+        if (existing != null) {
+          return existing;
+        }
+      }
+      if (ex.getCause() instanceof BigqueryException) {
+        throw (BigqueryException) ex.getCause();
+      }
+      throw new RuntimeException(ex);
+    } catch (InterruptedException ex) {
+      throw new BigqueryException("interrupted");
+    }
+  }
+
+  // Whether an upload that failed this way may have left a load job behind. BigQuery makes the
+  // job when the last chunk lands, so any failure that could have lost or missed the answer to
+  // that request counts, whether it was the library that ran out of attempts on it or upload()
+  // (shouldResendUpload()). A 4xx does not: BigQuery answered, and refused. Neither does a
+  // lookup that failed, which asked this very question already.
+  static boolean mayHaveLeftAJob(Throwable uploadFailure, boolean anEarlierAttemptMayHave) {
+    if (uploadFailure instanceof JobLookupException) {
+      return false;
+    }
+    if (anEarlierAttemptMayHave) {
+      return true;
+    }
+    Throwable cause = uploadFailure == null ? null : uploadFailure.getCause();
+    return cause instanceof BigQueryException && isTransientFailure((BigQueryException) cause);
+  }
+
+  // An upload refused as a duplicate whose job could not be looked up.
+  private static class JobLookupException extends BigqueryException {
+    JobLookupException(String message, Throwable cause) {
+      super(message, cause);
+    }
+  }
+
+  // The chunk size the upload goes up in, the channel's own default (60 x 256 KiB);
+  // uploadChunkSizeFor() nudges it for a file that is a multiple of it. Public for the
+  // mock-server tests, which size their files by it.
+  public static final int DEFAULT_UPLOAD_CHUNK_SIZE = 60 * 256 * 1024;
+
+  // The channel's unit: it rounds a chunk size up to a multiple of this, and cuts what it sends
+  // down to one. Both constants copy the library's own (BaseWriteChannel's MIN_CHUNK_SIZE and
+  // DEFAULT_CHUNK_SIZE, private there); a library bump that changes the unit shows in the
+  // mock-server tests' Content-Range checks.
+  static final int UPLOAD_CHUNK_SIZE_STEP = 256 * 1024;
+
+  // The chunk size to upload a file of `fileSize` bytes with: the library's default, unless the
+  // file is an exact multiple of it. BaseWriteChannel sends a chunk whenever its buffer reaches
+  // the chunk size, and close() sends whatever is left as the final request, the one that
+  // completes the session and creates the load job. With nothing left, the library skips that
+  // request (HttpBigQueryRpc#write returns null for length 0, on upstream main as well): the
+  // session is never completed, no job exists, getJob() is null, and the waiter failed on it
+  // with a NullPointerException. That is a gap in the library: its channel expects the job back
+  // from that zero-length write (TableDataWriteChannelTest#testCloseWithoutFlush), and
+  // google-cloud-storage's RPC does send it, as "Content-Range: bytes */<size>", which BigQuery
+  // accepts too (verified). Sending it from here, which was tried first, means building and
+  // reading that request ourselves, and grew well beyond this; a chunk size the file isn't a
+  // multiple of always leaves a final chunk instead, and keeps every request the library's own.
+  // The next candidate is 256 KiB larger, as the library rounds a chunk size up to a multiple
+  // of that.
+  //
+  // This relies on no write to the channel exceeding 256 KiB (uploadOnce() writes by that
+  // much, the channel's unit, at most): the buffer
+  // is below the chunk size before each write, so it can't end more than 256 KiB past it, and
+  // the channel, which cuts what it sends down to a multiple of 256 KiB, then sends exactly
+  // the chunk size; a larger write could leave a remainder this arithmetic doesn't expect. An
+  // empty file is left as it was (nothing to send at all, so no job); a writer only creates
+  // its file on the first row, so the plugin never loads one.
+  static int uploadChunkSizeFor(long fileSize) {
+    int chunkSize = DEFAULT_UPLOAD_CHUNK_SIZE;
+    while (fileSize > 0 && fileSize % chunkSize == 0) {
+      chunkSize += UPLOAD_CHUNK_SIZE_STEP;
+    }
+    return chunkSize;
+  }
+
+  // Package-private so the MockWebServer tests can lose an attempt the way a reset under TLS
+  // does, which a plain-HTTP server can't stage: the library retries whatever it shows it.
+  Job uploadOnce(
+      Path loadFile,
+      String table,
+      String jobId,
+      WriteChannelConfiguration writeChannelConfiguration) {
+    TableDataWriteChannel writer;
+    // The channel reports network failures as BigQueryException (a RuntimeException), not
+    // IOException: BigQueryRpc#write translates the IOException and flushBuffer() rethrows it.
+    // IOException here comes from the local file: opening, reading or closing it.
+    try {
+      // Opened and sized before the session is: a file that is missing or can't be read fails
+      // here, with no request made and no session left behind.
+      try (InputStream in = Files.newInputStream(loadFile)) {
+        int chunkSize = uploadChunkSizeFor(Files.size(loadFile));
+        writer = bigquery.writer(jobIdWithLocation(jobId), writeChannelConfiguration);
+        writer.setChunkSize(chunkSize);
+        // Written by the channel's unit at most, which uploadChunkSizeFor() counts on.
+        byte[] buffer = new byte[UPLOAD_CHUNK_SIZE_STEP];
+        for (int read; (read = in.read(buffer)) != -1; ) {
+          writer.write(ByteBuffer.wrap(buffer, 0, read));
+        }
+      }
+      // Deliberately not closed by try-with-resources: closing the channel after a failed
+      // upload finalizes the resumable session with the bytes sent so far, and BigQuery then
+      // starts a load job for that partial file. It is only closed (and the load job started)
+      // once the whole file has been written.
+      writer.close();
+    } catch (IOException e) {
+      // A file that can't be read won't become readable by retrying; ruby's with_network_retry
+      // only retries socket errors too.
+      throw new BigqueryException(uploadFailureMessage(loadFile, table, e), e);
+    } catch (BigQueryException e) {
+      // A 409 on the request that creates the job means a previous attempt did create it (it is
+      // the final chunk that creates the job) but its response was lost, so the retry under the
+      // same job id is refused. The job id is a fresh UUID per load(), so nothing else can
+      // conflict; and rather than trusting the error text (the library doesn't parse the error
+      // body on this path, so there is no structured reason either), the job is looked up: if
+      // it exists, wait for it instead of failing, or of starting a second one. If it ran and
+      // failed, the caller's job-level retry resubmits under a new id as usual.
+      // ruby (verified): with_network_retry re-sends insert_job under the same job_id, the retry
+      // gets 409 "duplicate: Already Exists: Job", load raises Error, and since the first job did
+      // run its rows are in the table, so the user's rerun appends them a second time. This goes
+      // one step further on purpose.
+      if (e.getCode() == 409) {
+        Job existing = lookUpRefusedJob(jobId, loadFile, table, e);
+        if (existing != null) {
+          return existing;
+        }
+        // jobLocation() was resolved by the lookup above, so this costs no further request.
+        logger.warn(
+            "embulk-output-bigquery: the upload of {} was refused as a duplicate of job_id:[{}], but no such job was found in {}; its rows may already be in {}:{}.{}",
+            loadFile,
+            jobId,
+            jobLocation() == null ? "the default location" : jobLocation(),
+            destinationProject,
+            destinationDataset,
+            table);
+      }
+      throw uploadFailure(loadFile, table, e);
+    }
+    return writer.getJob();
+  }
+
+  // The job a same-id upload retry was refused for (uploadOnce), or null if there is none. A
+  // lookup that fails ends the load: the job's state is unknown, and a new id could load the rows
+  // twice.
+  private Job lookUpRefusedJob(
+      String jobId, Path loadFile, String table, BigQueryException refusal) {
+    try {
+      return lookUpJob(jobId);
+    } catch (RetryGiveupException ex) {
+      BigqueryException failure =
+          new JobLookupException(
+              String.format(
+                  "embulk-output-bigquery: failed to look up job_id:[%s] after the upload of %s to %s:%s.%s was refused as a duplicate of it, message: %s",
+                  jobId,
+                  loadFile,
+                  destinationProject,
+                  destinationDataset,
+                  table,
+                  ex.getCause().getMessage()),
+              ex.getCause());
+      failure.addSuppressed(refusal);
+      throw failure;
+    } catch (InterruptedException ex) {
+      throw new BigqueryException("interrupted");
+    }
+  }
+
+  // The job a failed upload left behind, or null if there is none or it can't be told: the 409
+  // case of uploadOnce() (see the comment there) reached without a 409, since nothing re-sent
+  // the file. One request, checked once before giving up.
+  private Job jobLeftByAFailedUpload(String jobId, Path loadFile, String table) {
+    Job existing;
+    try {
+      existing = lookUpJob(jobId);
+    } catch (InterruptedException ex) {
+      // The run is being cancelled. Say so to whatever blocks next, since the upload failure
+      // this was checking on is about to propagate in its place.
+      Thread.currentThread().interrupt();
+      return null;
+    } catch (RuntimeException | RetryGiveupException ex) {
+      logger.warn(
+          "embulk-output-bigquery: could not tell whether the failed upload of {} left job_id:[{}] behind",
+          loadFile,
+          jobId,
+          ex);
+      return null;
+    }
+    if (existing != null) {
+      logger.warn(
+          "embulk-output-bigquery: the upload of {} failed but had created job_id:[{}]; waiting for it rather than failing, which would load its rows again on a rerun",
+          loadFile,
+          jobId);
+    }
+    return existing;
+  }
+
+  // The job with this id, or null if BigQuery has none. Retried with the job-retry waits.
+  private Job lookUpJob(String jobId) throws RetryGiveupException, InterruptedException {
+    return buildJobRetryExecutor()
+        .runInterruptible(
+            new Retryable<Job>() {
+              @Override
+              public Job call() {
+                // Inside call() so that jobLocation() failing counts as the lookup failing.
+                return bigquery.getJob(
+                    JobId.newBuilder().setJob(jobId).setLocation(jobLocation()).build());
+              }
+
+              @Override
+              public boolean isRetryableException(Exception exception) {
+                return exception instanceof BigQueryException
+                    && isTransientFailure((BigQueryException) exception);
+              }
+
+              @Override
+              public void onRetry(
+                  Exception exception, int retryCount, int retryLimit, int retryWait) {
+                logger.warn(
+                    "embulk-output-bigquery: looking up job_id:[{}] failed. Retrying {}/{} after {} seconds. Message: {}",
+                    jobId,
+                    retryCount,
+                    retryLimit,
+                    retryWait / 1000,
+                    exception.getMessage());
+              }
+
+              @Override
+              public void onGiveup(Exception firstException, Exception lastException)
+                  throws RetryGiveupException {
+                throw new RetryGiveupException(lastException);
+              }
+            });
+  }
+
+  // The exception for an upload attempt that failed with `e`: a BigqueryUploadException, which
+  // upload() re-sends the file for, only when shouldResendUpload() says so.
+  private BigqueryException uploadFailure(Path loadFile, String table, BigQueryException e) {
+    String msg = uploadFailureMessage(loadFile, table, e);
+    return shouldResendUpload(e)
+        ? new BigqueryUploadException(msg, e)
+        : new BigqueryException(msg, e);
+  }
+
+  // Whether upload() should re-send the whole file in a new session. The library retries each
+  // request of an upload `retries` times inside the session, with the backoff from
+  // buildRetrySettings(), but judges only the outer exception: on a TLS connection the JDK
+  // reports a reset or a broken pipe as an SSLException with the socket error as its cause, and
+  // that it won't retry. Those are re-sent here, as ruby's with_network_retry re-sends the same
+  // socket errors (wrapped in SSLError by httpclient); what the library did retry is not, as that
+  // would multiply both the attempts and the bytes by `retries` again. ruby retries less still:
+  // its client library is set to no retries, and the Error a 5xx becomes is not one of the three
+  // classes with_job_retry rescues.
+  // Package-private for the unit test: a TLS-level failure can't be staged on the plain-HTTP
+  // MockWebServer.
+  static boolean shouldResendUpload(BigQueryException e) {
+    return !e.isRetryable() && hasSocketErrorCause(e);
+  }
+
+  // A failure about the network or the service rather than the request, so it may have lost an
+  // answer: used to tell whether a job may be out there (mayHaveLeftAJob) and whether to retry
+  // the jobs.get that would find it. That one retries what the library retried as well: it is a
+  // few hundred bytes, and giving up fails a load whose job may have run.
+  private static boolean isTransientFailure(BigQueryException e) {
+    return e.isRetryable() || hasSocketErrorCause(e);
+  }
+
+  // A socket error anywhere down the cause chain; see shouldResendUpload().
+  private static boolean hasSocketErrorCause(BigQueryException e) {
+    for (Throwable cause = e.getCause(); cause != null; cause = cause.getCause()) {
+      if (cause instanceof SocketException || cause instanceof SocketTimeoutException) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private String uploadFailureMessage(Path loadFile, String table, Exception cause) {
+    return String.format(
+        "embulk-output-bigquery: failed to upload %s to %s:%s.%s, message: %s",
+        loadFile, destinationProject, destinationDataset, table, cause.getMessage());
+  }
+
   public JobStatistics.CopyStatistics copy(
       String sourceTable, String destinationTable, JobInfo.WriteDisposition writeDisposition)
       throws BigqueryException {
@@ -437,14 +946,8 @@ public class BigqueryClient {
   private JobStatistics.CopyStatistics copy(
       TableId sourceTable, TableId destinationTable, JobInfo.WriteDisposition writeDisposition)
       throws BigqueryException {
-    int retries = task.getRetries();
-
     try {
-      return RetryExecutor.builder()
-          .withRetryLimit(retries)
-          .withInitialRetryWaitMillis(2 * 1000)
-          .withMaxRetryWaitMillis(10 * 1000)
-          .build()
+      return buildJobRetryExecutor()
           .runInterruptible(
               new Retryable<JobStatistics.CopyStatistics>() {
                 @Override
@@ -460,7 +963,7 @@ public class BigqueryClient {
                   Job job =
                       bigquery.create(
                           JobInfo.newBuilder(copyJobConfiguration)
-                              .setJobId(JobId.of(jobId))
+                              .setJobId(jobIdWithLocation(jobId))
                               .build());
                   return (JobStatistics.CopyStatistics) waitForCopy(job);
                 }
@@ -480,7 +983,7 @@ public class BigqueryClient {
                       String.format(
                           "embulk-output-bigquery: Copy job failed. Retrying %d/%d after %d seconds. Message: %s",
                           retryCount, retryLimit, retryWait / 1000, exception.getMessage());
-                  if (retryCount % retries == 0) {
+                  if (retryCount % task.getRetries() == 0) {
                     logger.warn(message, exception);
                   } else {
                     logger.warn(message);
@@ -573,13 +1076,8 @@ public class BigqueryClient {
   }
 
   public TableResult runQuery(String query) {
-    int retries = task.getRetries();
     try {
-      return RetryExecutor.builder()
-          .withRetryLimit(retries)
-          .withInitialRetryWaitMillis(2 * 1000)
-          .withMaxRetryWaitMillis(10 * 1000)
-          .build()
+      return buildJobRetryExecutor()
           .runInterruptible(
               new Retryable<TableResult>() {
                 @Override
@@ -587,11 +1085,7 @@ public class BigqueryClient {
                   QueryJobConfiguration configuration =
                       QueryJobConfiguration.newBuilder(query).setUseLegacySql(false).build();
                   String job = String.format("embulk_query_job_%s", UUID.randomUUID());
-                  JobId.Builder builder = JobId.newBuilder().setJob(job);
-                  if (location != null) {
-                    builder.setLocation(location);
-                  }
-                  return bigquery.query(configuration, builder.build());
+                  return bigquery.query(configuration, jobIdWithLocation(job));
                 }
 
                 @Override
@@ -608,7 +1102,7 @@ public class BigqueryClient {
                       String.format(
                           "embulk-output-bigquery: Query job failed. Retrying %d/%d after %d seconds. Message: %s",
                           retryCount, retryLimit, retryWait / 1000, exception.getMessage());
-                  if (retryCount % retries == 0) {
+                  if (retryCount % task.getRetries() == 0) {
                     logger.warn(message, exception);
                   } else {
                     logger.warn(message);
@@ -696,14 +1190,8 @@ public class BigqueryClient {
   }
 
   public JobStatistics.QueryStatistics executeQuery(String query) {
-    int retries = task.getRetries();
-
     try {
-      return RetryExecutor.builder()
-          .withRetryLimit(retries)
-          .withInitialRetryWaitMillis(2 * 1000)
-          .withMaxRetryWaitMillis(10 * 1000)
-          .build()
+      return buildJobRetryExecutor()
           .runInterruptible(
               new Retryable<JobStatistics.QueryStatistics>() {
                 @Override
@@ -713,14 +1201,11 @@ public class BigqueryClient {
 
                   QueryJobConfiguration queryConfig =
                       QueryJobConfiguration.newBuilder(query).setUseLegacySql(false).build();
-                  JobId.Builder jobIdBuilder = JobId.newBuilder().setJob(jobId);
-                  if (location != null) {
-                    jobIdBuilder.setLocation(location);
-                  }
-
                   Job job =
                       bigquery.create(
-                          JobInfo.newBuilder(queryConfig).setJobId(jobIdBuilder.build()).build());
+                          JobInfo.newBuilder(queryConfig)
+                              .setJobId(jobIdWithLocation(jobId))
+                              .build());
                   return (JobStatistics.QueryStatistics) waitForQuery(job);
                 }
 
@@ -739,7 +1224,7 @@ public class BigqueryClient {
                       String.format(
                           "embulk-output-bigquery: Query job failed. Retrying %d/%d after %d seconds. Message: %s",
                           retryCount, retryLimit, retryWait / 1000, exception.getMessage());
-                  if (retryCount % retries == 0) {
+                  if (retryCount % task.getRetries() == 0) {
                     logger.warn(message, exception);
                   } else {
                     logger.warn(message);
