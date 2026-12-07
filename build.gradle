@@ -82,7 +82,8 @@ publishing {
 }
 
 gem {
-    from("LICENSE")  // Optional -- if you need other files in the gem.
+    // The plugin's own license, and the notice of the Ruby library two classes are ports of.
+    from("LICENSE.txt", "LICENSE-ruby.txt")
     authors = [ "giwa" ]
     email = [ "ugw.gi.world@gmail.com" ]
     // "description" of the gem is copied from "description" of your Gradle project.

@@ -3,28 +3,24 @@ package org.embulk.output.bigquery_java.converter;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.math.BigDecimal;
+import java.time.format.DateTimeParseException;
 import org.embulk.output.bigquery_java.BigqueryUtil;
 import org.embulk.output.bigquery_java.config.BigqueryColumnOption;
 import org.embulk.output.bigquery_java.config.BigqueryColumnOptionType;
-import org.embulk.output.bigquery_java.config.PluginTask;
+import org.embulk.output.bigquery_java.converter.time.RubyCompatibleTimeParser;
+import org.embulk.output.bigquery_java.converter.time.RubyCompatibleTimeParserFactory;
+import org.embulk.output.bigquery_java.converter.time.TimeOptionException;
 import org.embulk.output.bigquery_java.exception.BigqueryNotSupportedTypeException;
 import org.embulk.output.bigquery_java.exception.BigqueryTypeCastException;
-import org.embulk.util.timestamp.TimestampFormatter;
 
 public class BigqueryStringConverter {
-  @SuppressWarnings("deprecation") // The use of org.embulk.spi.time.Timestamp
   public static void convertAndSet(
       ObjectNode node,
       String name,
       String src,
       BigqueryColumnOptionType bigqueryColumnOptionType,
       BigqueryColumnOption columnOption,
-      PluginTask task) {
-    TimestampFormatter timestampFormat;
-    String pattern;
-    String timezone;
-    TimestampFormatter parser;
-    org.embulk.spi.time.Timestamp ts;
+      RubyCompatibleTimeParserFactory timeParserFactory) {
     switch (bigqueryColumnOptionType) {
       case BOOLEAN:
         if (src == null) {
@@ -62,84 +58,40 @@ public class BigqueryStringConverter {
         node.put(name, src);
         break;
       case TIMESTAMP:
-        if (columnOption.getTimestampFormat().isPresent()) {
-          pattern = columnOption.getTimestampFormat().get();
-          timezone = columnOption.getTimezone().orElse(task.getDefaultTimezone());
-          parser =
-              TimestampFormatter.builder(pattern, true).setDefaultZoneFromString(timezone).build();
-          ts = org.embulk.spi.time.Timestamp.ofInstant(parser.parse(src));
-          timestampFormat =
-              TimestampFormatter.builder("%Y-%m-%d %H:%M:%S.%6N %:z", true)
-                  .setDefaultZoneFromString(timezone)
-                  .build();
-          node.put(name, timestampFormat.format(ts.getInstant()));
-        } else {
-          // Users must care of BQ timestamp format by themselves with no timestamp_format
-          if (src == null) {
-            node.putNull(name);
-          } else {
-            node.put(name, src);
-          }
-        }
-        break;
       case DATETIME:
-        if (columnOption.getTimestampFormat().isPresent()) {
-          pattern = columnOption.getTimestampFormat().get();
-          timezone = columnOption.getTimezone().orElse(task.getDefaultTimezone());
-          parser =
-              TimestampFormatter.builder(pattern, true).setDefaultZoneFromString(timezone).build();
-          ts = org.embulk.spi.time.Timestamp.ofInstant(parser.parse(src));
-          timestampFormat =
-              TimestampFormatter.builder("%Y-%m-%d %H:%M:%S.%6N", true)
-                  .setDefaultZoneFromString(timezone)
-                  .build();
-          node.put(name, timestampFormat.format(ts.getInstant()));
-        } else {
-          // Users must care of BQ datetime format by themselves with no timestamp_format
-          if (src == null) {
-            node.putNull(name);
-          } else {
-            node.put(name, src);
-          }
-        }
-        break;
       case DATE:
-        if (columnOption.getTimestampFormat().isPresent()) {
-          pattern = columnOption.getTimestampFormat().get();
-          timezone = columnOption.getTimezone().orElse(task.getDefaultTimezone());
-          parser =
-              TimestampFormatter.builder(pattern, true).setDefaultZoneFromString(timezone).build();
-          try {
-            ts = org.embulk.spi.time.Timestamp.ofInstant(parser.parse(src));
-          } catch (org.embulk.util.rubytime.RubyDateTimeParseException e) {
-            throw new BigqueryTypeCastException(e.getMessage());
-          }
-          timestampFormat =
-              TimestampFormatter.builder("%Y-%m-%d", true)
-                  .setDefaultZoneFromString(timezone)
-                  .build();
-          node.put(name, timestampFormat.format(ts.getInstant()));
-        } else {
-          // Users must care of BQ date format by themselves with no timestamp_format
+        {
+          // Read as ruby does (see RubyCompatibleTimeParser): the wall clock as written, with
+          // an offset in the input swapped for `timezone` rather than applied.
           if (src == null) {
             node.putNull(name);
-          } else {
-            node.put(name, src);
+            break;
           }
+          String converted =
+              convertTime(
+                  src,
+                  bigqueryColumnOptionType,
+                  timeParserFactory.parserFor(columnOption, bigqueryColumnOptionType));
+          // Null: no timestamp_format, and users must care of BQ format by themselves.
+          node.put(name, converted == null ? src : converted);
+          break;
         }
-        break;
       case RECORD:
         if (src == null) {
           node.putNull(name);
         } else {
           try {
             JsonNode parsed = BigqueryUtil.getObjectMapper().readTree(src);
-            if (columnOption != null && columnOption.getFields().isPresent() && task != null) {
+            if (columnOption != null && columnOption.getFields().isPresent()) {
               parsed =
                   BigqueryRecordConverter.convertRecordValue(
-                      parsed, columnOption.getFields().get(), task);
+                      parsed, columnOption.getFields().get(), timeParserFactory);
             }
             node.set(name, parsed);
+          } catch (TimeOptionException e) {
+            // A nested field's parser that can't be built (its timezone or pattern): the
+            // configuration error it is, not a value's, as convertTime() promises.
+            throw e;
           } catch (Exception e) {
             throw new BigqueryTypeCastException(
                 String.format("%s cannot be converted to RECORD: %s", src, e.getMessage()));
@@ -153,6 +105,23 @@ public class BigqueryStringConverter {
         break;
       default:
         throw new BigqueryNotSupportedTypeException("Invalid data convert for String");
+    }
+  }
+
+  // The reading of a string as `type`, TIMESTAMP, DATETIME or DATE, with the option's parser (its
+  // timestamp_format and timezone, RubyCompatibleTimeParserFactory.get()): ruby's string_converter,
+  // which a field nested in a RECORD goes through too (BigqueryRecordConverter). Null when the
+  // value is to be left as it is, a TIMESTAMP or DATETIME with no timestamp_format to read it
+  // with. A value the pattern doesn't read is a BigqueryTypeCastException (ruby:
+  // with_typecast_error); anything else is about the pattern or the timezone, and goes up as
+  // the configuration error it is.
+  static String convertTime(
+      String src, BigqueryColumnOptionType type, RubyCompatibleTimeParser parser) {
+    try {
+      return parser.convert(src, type);
+    } catch (DateTimeParseException e) {
+      throw new BigqueryTypeCastException(
+          String.format("%s cannot be converted to %s: %s", src, type, e.getMessage()));
     }
   }
 }

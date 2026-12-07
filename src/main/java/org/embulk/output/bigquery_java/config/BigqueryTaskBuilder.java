@@ -12,8 +12,10 @@ public class BigqueryTaskBuilder {
   private static final String uniqueName = UUID.randomUUID().toString().replace("-", "_");
 
   public static PluginTask build(PluginTask task) {
-    // Sample the clock once so table and old_table share the same timestamp, as in ruby.
+    // Sample the clock once so table and old_table share the same timestamp, as in ruby. It is
+    // the run's start for the time converters of every task too, see PluginTask.getStartedAt().
     Instant now = Instant.now();
+    task.setStartedAt(now.toEpochMilli());
     ZoneId zone = ZoneId.systemDefault();
     task.setTable(expandStrftime(task.getTable(), zone, now));
     // old_table is only consumed by replace_backup, which isn't supported yet, but expand it here

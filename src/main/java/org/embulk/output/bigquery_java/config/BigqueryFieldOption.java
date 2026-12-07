@@ -6,7 +6,7 @@ import org.embulk.util.config.Config;
 import org.embulk.util.config.ConfigDefault;
 import org.embulk.util.config.Task;
 
-public interface BigqueryFieldOption extends Task, DescribedOption {
+public interface BigqueryFieldOption extends Task, DescribedOption, TimeFormatOption {
 
   @Config("name")
   String getName();

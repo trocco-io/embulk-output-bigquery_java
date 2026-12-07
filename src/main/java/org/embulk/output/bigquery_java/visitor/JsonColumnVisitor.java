@@ -2,6 +2,7 @@ package org.embulk.output.bigquery_java.visitor;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Optional;
@@ -9,22 +10,25 @@ import org.embulk.output.bigquery_java.BigqueryUtil;
 import org.embulk.output.bigquery_java.BigqueryValueConverter;
 import org.embulk.output.bigquery_java.config.BigqueryColumnOption;
 import org.embulk.output.bigquery_java.config.BigqueryColumnOptionType;
-import org.embulk.output.bigquery_java.config.PluginTask;
 import org.embulk.output.bigquery_java.converter.BigqueryRecordConverter;
+import org.embulk.output.bigquery_java.converter.time.RubyCompatibleTimeParserFactory;
 import org.embulk.spi.Column;
 import org.embulk.spi.PageReader;
 
 public class JsonColumnVisitor implements BigqueryColumnVisitor {
   final PageReader reader;
   private final ObjectNode node;
-  private PluginTask task;
   private List<BigqueryColumnOption> columnOptions;
+  // The run's time parsers, one per timestamp_format and timezone, see BigqueryPageOutput.
+  private final RubyCompatibleTimeParserFactory timeParserFactory;
 
   public JsonColumnVisitor(
-      PluginTask task, PageReader reader, List<BigqueryColumnOption> columnOptions) {
-    this.task = task;
+      PageReader reader,
+      List<BigqueryColumnOption> columnOptions,
+      RubyCompatibleTimeParserFactory timeParserFactory) {
     this.reader = reader;
     this.columnOptions = columnOptions;
+    this.timeParserFactory = timeParserFactory;
     this.node = BigqueryUtil.getObjectMapper().createObjectNode();
   }
 
@@ -112,7 +116,7 @@ public class JsonColumnVisitor implements BigqueryColumnVisitor {
           reader.getString(column),
           bigqueryColumnOptionType,
           bigqueryColumnOption,
-          this.task);
+          this.timeParserFactory);
     }
   }
 
@@ -139,7 +143,7 @@ public class JsonColumnVisitor implements BigqueryColumnVisitor {
           reader.getTimestamp(column),
           bigqueryColumnOptionType,
           bigqueryColumnOption,
-          this.task);
+          this.timeParserFactory);
     }
   }
 
@@ -156,15 +160,18 @@ public class JsonColumnVisitor implements BigqueryColumnVisitor {
           && columnOption.get().getType().isPresent()
           && columnOption.get().getType().get().equals("RECORD")
           && columnOption.get().getFields().isPresent()) {
+        JsonNode parsed;
         try {
-          JsonNode parsed = BigqueryUtil.getObjectMapper().readTree(jsonStr);
-          JsonNode converted =
-              BigqueryRecordConverter.convertRecordValue(
-                  parsed, columnOption.get().getFields().get(), this.task);
-          node.set(column.getName(), converted);
-        } catch (Exception e) {
+          parsed = BigqueryUtil.getObjectMapper().readTree(jsonStr);
+        } catch (IOException e) {
           throw new RuntimeException(e);
         }
+        // A field's value that can't be read goes up as it is: ruby's json_converter puts no
+        // with_typecast_error around a RECORD, so the field converter's error is the record's.
+        node.set(
+            column.getName(),
+            BigqueryRecordConverter.convertRecordValue(
+                parsed, columnOption.get().getFields().get(), this.timeParserFactory));
       } else if (columnOption.isPresent()
           && columnOption.get().getType().isPresent()
           && columnOption.get().getType().get().equals("JSON")) {
