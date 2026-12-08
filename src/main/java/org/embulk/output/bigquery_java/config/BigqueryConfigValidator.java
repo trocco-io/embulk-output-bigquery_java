@@ -1,8 +1,17 @@
 package org.embulk.output.bigquery_java.config;
 
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
 import java.util.Locale;
 import org.embulk.config.ConfigException;
+import org.embulk.output.bigquery_java.converter.time.RubyCompatibleTimeParser;
+import org.embulk.output.bigquery_java.converter.time.TimeOptionException;
+import org.embulk.output.bigquery_java.converter.time.Timezones;
+import org.embulk.spi.Column;
+import org.embulk.spi.Schema;
+import org.embulk.spi.type.Type;
+import org.embulk.spi.type.Types;
 
 public class BigqueryConfigValidator {
   // Every *_sec value ends up as int milliseconds in the Google client or RetryExecutor.
@@ -16,12 +25,138 @@ public class BigqueryConfigValidator {
     task.setMode(task.getMode().toLowerCase(Locale.ROOT));
   }
 
-  public static void validate(PluginTask task) {
+  public static void validate(PluginTask task, Schema schema) {
     validateMode(task);
     validateModeAndAutoCreteTable(task);
     validateClustering(task);
     validateRetrySettings(task);
     validateTimeouts(task);
+    validateTimeOptions(task, schema);
+  }
+
+  // Every timezone and timestamp_format of the task, nested fields included, built as the
+  // converters build them (RubyCompatibleTimeParser.of), so that what they would refuse on the
+  // first value fails the transaction instead, before anything is read or made in BigQuery: a
+  // timezone ruby's TimeWithZone doesn't take, a java: pattern with a letter DateTimeFormatter
+  // doesn't know or with a zone letter that isn't an offset. Ruby checks the timezone there too
+  // (its converters' initialize) but not the pattern (its strptime fails per value), so the
+  // pattern check is stricter, and only about what embulk itself refuses, and only for a pattern
+  // that is used at all.
+  public static void validateTimeOptions(PluginTask task, Schema schema) throws ConfigException {
+    String defaultTimezone = task.getDefaultTimezone();
+    // default_timestamp_format is written with where a timestamp column goes out as STRING with
+    // no timestamp_format of its own; otherwise it is never looked at, and isn't checked.
+    boolean defaultWritten =
+        task.getColumnOptions().orElse(Collections.emptyList()).stream()
+            .anyMatch(
+                option ->
+                    !option.getTimestampFormat().isPresent()
+                        && "STRING".equals(option.getType().orElse(null))
+                        && schema.getColumns().stream()
+                            .anyMatch(
+                                column ->
+                                    column.getName().equals(option.getName())
+                                        && Types.TIMESTAMP.equals(column.getType())));
+    validateTimeOption(
+        defaultWritten ? task.getDefaultTimestampFormat() : null, defaultTimezone, false);
+    forEachOption(
+        task,
+        schema,
+        (option, type, columnType) -> {
+          // A column option's type exactly, as the visitors take it; a nested field's in any
+          // case, as its converter upper-cases it.
+          BigqueryColumnOptionType timeType = timeTypeOf(type, columnType == null);
+          // Only a pattern that is used is checked: one a value is read with, on a string column
+          // or in a nested field (the string converter: TIMESTAMP, DATETIME; a DATE is read with
+          // Time.parse), with the rules of reading; one an embulk timestamp is written with (a
+          // STRING on a timestamp column), as far as it builds. Any other (a DATE's, a timestamp
+          // column's TIMESTAMP's, a boolean column's) is never looked at, as in ruby.
+          boolean reads =
+              (columnType == null || Types.STRING.equals(columnType))
+                  && timeType != null
+                  && RubyCompatibleTimeParser.readsWithPattern(timeType);
+          boolean writes =
+              Types.TIMESTAMP.equals(columnType)
+                  && timeType != null
+                  && RubyCompatibleTimeParser.writesWithPattern(timeType);
+          validateTimeOption(
+              reads || writes ? option.getTimestampFormat().orElse(null) : null,
+              option.getTimezone().orElse(defaultTimezone),
+              reads);
+        });
+  }
+
+  // The option's type as the converters know it (RECORD and STRING included), or null for one
+  // they don't (JSON, an unknown one, none).
+  private static BigqueryColumnOptionType timeTypeOf(String type, boolean anyCase) {
+    if (type == null) {
+      return null;
+    }
+    try {
+      return BigqueryColumnOptionType.valueOf(anyCase ? type.toUpperCase(Locale.ROOT) : type);
+    } catch (IllegalArgumentException e) {
+      return null;
+    }
+  }
+
+  // `columnType` is the input column's type, or null for a nested field (read as a string
+  // column's is, in a string or a json column).
+  private interface OptionCheck {
+    void accept(TimeFormatOption option, String type, Type columnType);
+  }
+
+  // The timezone as the converters take it, and the pattern as embulk's parser takes it, with
+  // the rules of reading a value only where a value is read with it (TIMESTAMP, DATETIME); for
+  // any other option, and for the defaults, the pattern only has to build, as an embulk
+  // timestamp is written out with it.
+  private static void validateTimeOption(String format, String timezone, boolean parses)
+      throws ConfigException {
+    try {
+      Timezones.zoneId(timezone);
+      if (format != null) {
+        RubyCompatibleTimeParser.checkPattern(format, parses);
+      }
+    } catch (TimeOptionException e) {
+      throw new ConfigException(e.getMessage(), e);
+    }
+  }
+
+  // Every column option and every field nested under one, however deep, with its type and its
+  // input column's.
+  private static void forEachOption(PluginTask task, Schema schema, OptionCheck check) {
+    for (BigqueryColumnOption option : task.getColumnOptions().orElse(Collections.emptyList())) {
+      Type columnType =
+          schema.getColumns().stream()
+              .filter(column -> column.getName().equals(option.getName()))
+              .map(Column::getType)
+              .findFirst()
+              .orElse(null);
+      if (columnType == null) {
+        // Ruby makes a converter for a column of the schema only: an option of any other column
+        // is never looked at.
+        continue;
+      }
+      check.accept(option, option.getType().orElse(null), columnType);
+      if ("RECORD".equals(option.getType().orElse(null))) {
+        option.getFields().ifPresent(fields -> forEachField(fields, check));
+      }
+    }
+  }
+
+  private static void forEachField(List<BigqueryFieldOption> fields, OptionCheck check) {
+    for (BigqueryFieldOption field : fields) {
+      check.accept(field, field.getType(), null);
+      if (isRecord(field.getType())) {
+        field.getFields().ifPresent(nested -> forEachField(nested, check));
+      }
+    }
+  }
+
+  // Ruby makes the field converters for a RECORD only: `fields` of any other type are never
+  // looked at. A nested field's type in any case, as its converter takes it (a column option's is
+  // compared exactly, as the visitors compare it).
+  private static boolean isRecord(String type) {
+    return type != null && type.equalsIgnoreCase("RECORD");
   }
 
   public static void validateRetrySettings(PluginTask task) throws ConfigException {

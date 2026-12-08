@@ -3,8 +3,8 @@ package org.embulk.output.bigquery_java;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.embulk.output.bigquery_java.config.BigqueryColumnOption;
 import org.embulk.output.bigquery_java.config.BigqueryColumnOptionType;
-import org.embulk.output.bigquery_java.config.PluginTask;
 import org.embulk.output.bigquery_java.converter.*;
+import org.embulk.output.bigquery_java.converter.time.RubyCompatibleTimeParserFactory;
 
 public class BigqueryValueConverter {
   // TODO: refactor later
@@ -14,9 +14,9 @@ public class BigqueryValueConverter {
       String src,
       BigqueryColumnOptionType bigqueryColumnOptionType,
       BigqueryColumnOption columnOption,
-      PluginTask task) {
+      RubyCompatibleTimeParserFactory timeParserFactory) {
     BigqueryStringConverter.convertAndSet(
-        node, name, src, bigqueryColumnOptionType, columnOption, task);
+        node, name, src, bigqueryColumnOptionType, columnOption, timeParserFactory);
   }
 
   @SuppressWarnings("deprecation") // The use of org.embulk.spi.time.Timestamp
@@ -26,9 +26,9 @@ public class BigqueryValueConverter {
       org.embulk.spi.time.Timestamp src,
       BigqueryColumnOptionType bigqueryColumnOptionType,
       BigqueryColumnOption columnOption,
-      PluginTask task) {
+      RubyCompatibleTimeParserFactory timeParserFactory) {
     BigqueryTimestampConverter.convertAndSet(
-        node, name, src, bigqueryColumnOptionType, columnOption, task);
+        node, name, src, bigqueryColumnOptionType, columnOption, timeParserFactory);
   }
 
   public static void convertAndSet(

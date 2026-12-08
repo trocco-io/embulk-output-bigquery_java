@@ -62,6 +62,20 @@ public class TestBigqueryTaskBuilder {
     assertEquals(tableSuffix, oldTableSuffix);
   }
 
+  // The moment the time converters read a named timezone's offset at, once for every task (ruby:
+  // TimeWithZone.zone_offset in the transaction's create_converters).
+  @Test
+  public void build_setsTheStartOfTheRunForEveryTask() {
+    long before = Instant.now().toEpochMilli();
+    PluginTask task =
+        BigqueryTaskBuilder.build(
+            CONFIG_MAPPER.map(loadYamlResource(embulk, "base.yml"), PluginTask.class));
+    long after = Instant.now().toEpochMilli();
+
+    long startedAt = task.getStartedAt();
+    assertTrue(before <= startedAt && startedAt <= after);
+  }
+
   @Test
   public void build_expandsTableInSystemDefaultTimeZone() {
     // README promises the embulk server's local time, so switch the JVM default away from UTC and

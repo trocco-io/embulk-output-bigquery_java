@@ -10,7 +10,7 @@ import org.embulk.test.TestingEmbulk;
 import org.embulk.util.config.ConfigMapper;
 import org.embulk.util.config.ConfigMapperFactory;
 
-// Shared PluginTask-building helpers for isNeedUpdateTable()/buildPatchSchema()-related tests.
+// Shared PluginTask- and column_options-building helpers for tests.
 public final class PluginTaskUtil {
   private PluginTaskUtil() {}
 
@@ -36,6 +36,14 @@ public final class PluginTaskUtil {
     if (fields != null) {
       option.put("fields", fields);
     }
+    return option;
+  }
+
+  // A column_options / fields entry with a timezone, for the checks of it.
+  public static Map<String, Object> columnOptionWithTimezone(
+      String name, String type, String timezone) {
+    Map<String, Object> option = columnOption(name, type, "NULLABLE", null, null);
+    option.put("timezone", timezone);
     return option;
   }
 

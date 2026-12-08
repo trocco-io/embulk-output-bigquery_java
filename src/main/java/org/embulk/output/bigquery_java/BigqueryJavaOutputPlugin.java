@@ -47,7 +47,7 @@ public class BigqueryJavaOutputPlugin implements OutputPlugin {
     final ConfigMapper configMapper = CONFIG_MAPPER_FACTORY.createConfigMapper();
     final PluginTask task = configMapper.map(config, PluginTask.class);
     BigqueryConfigValidator.normalize(task);
-    BigqueryConfigValidator.validate(task);
+    BigqueryConfigValidator.validate(task, schema);
     BigqueryTaskBuilder.build(task);
     BigqueryClient client = new BigqueryClient(task, schema);
     autoCreate(task, client);
