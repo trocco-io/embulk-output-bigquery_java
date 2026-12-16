@@ -53,6 +53,10 @@ public class BigqueryUtil {
   }
 
   public static String chompPartitionDecorator(String table) {
-    return table.replaceAll("\\$.+\\z", "");
+    return table.replaceAll(PARTITION_DECORATOR_REGEXP, "");
+  }
+
+  public static boolean hasPartitionDecorator(String table) {
+    return table.matches(".*" + PARTITION_DECORATOR_REGEXP);
   }
 }
