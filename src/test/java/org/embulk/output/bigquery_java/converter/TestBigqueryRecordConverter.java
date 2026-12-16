@@ -2,18 +2,23 @@ package org.embulk.output.bigquery_java.converter;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import org.embulk.config.ConfigSource;
 import org.embulk.output.bigquery_java.BigqueryUtil;
 import org.embulk.output.bigquery_java.config.BigqueryFieldOption;
 import org.embulk.output.bigquery_java.config.PluginTask;
+import org.embulk.output.bigquery_java.converter.time.RubyCompatibleTimeParserFactory;
+import org.embulk.output.bigquery_java.exception.BigqueryTypeCastException;
 import org.embulk.util.config.ConfigMapper;
 import org.embulk.util.config.ConfigMapperFactory;
 import org.embulk.util.config.units.LocalFile;
@@ -25,6 +30,20 @@ public class TestBigqueryRecordConverter {
 
   private static final ConfigMapper CONFIG_MAPPER = CONFIG_MAPPER_FACTORY.createConfigMapper();
   private static final ObjectMapper OBJECT_MAPPER = BigqueryUtil.getObjectMapper();
+  private static final Instant STARTED_AT = Instant.parse("2020-05-01T00:00:00Z");
+  private static final RubyCompatibleTimeParserFactory TIME_PARSER_FACTORY =
+      new RubyCompatibleTimeParserFactory(STARTED_AT, "UTC", "%Y-%m-%d %H:%M:%S.%6N");
+
+  // The parsers of a task whose default_timezone matters to the test.
+  private static RubyCompatibleTimeParserFactory factoryOf(PluginTask task) {
+    return new RubyCompatibleTimeParserFactory(
+        STARTED_AT, task.getDefaultTimezone(), task.getDefaultTimestampFormat());
+  }
+
+  // BigqueryRecordConverter.convertRecordValue with the parsers of a UTC run.
+  private static JsonNode convert(JsonNode data, List<BigqueryFieldOption> fields) {
+    return BigqueryRecordConverter.convertRecordValue(data, fields, TIME_PARSER_FACTORY);
+  }
 
   private PluginTask createTask() {
     return createTask("UTC");
@@ -67,126 +86,116 @@ public class TestBigqueryRecordConverter {
 
   @Test
   public void testConvertStringField() throws Exception {
-    PluginTask task = createTask();
     ObjectNode data = OBJECT_MAPPER.createObjectNode();
     data.put("name", "test");
 
     List<BigqueryFieldOption> fields = new ArrayList<>();
     fields.add(createFieldOption("name", "STRING"));
 
-    JsonNode result = BigqueryRecordConverter.convertRecordValue(data, fields, task);
+    JsonNode result = convert(data, fields);
     assertEquals("test", result.get("name").asText());
   }
 
   @Test
   public void testConvertBooleanField() throws Exception {
-    PluginTask task = createTask();
     ObjectNode data = OBJECT_MAPPER.createObjectNode();
     data.put("flag", "true");
 
     List<BigqueryFieldOption> fields = new ArrayList<>();
     fields.add(createFieldOption("flag", "BOOLEAN"));
 
-    JsonNode result = BigqueryRecordConverter.convertRecordValue(data, fields, task);
+    JsonNode result = convert(data, fields);
     assertTrue(result.get("flag").isBoolean());
     assertEquals(true, result.get("flag").asBoolean());
   }
 
   @Test
   public void testConvertBooleanFieldNative() throws Exception {
-    PluginTask task = createTask();
     ObjectNode data = OBJECT_MAPPER.createObjectNode();
     data.put("flag", true);
 
     List<BigqueryFieldOption> fields = new ArrayList<>();
     fields.add(createFieldOption("flag", "BOOLEAN"));
 
-    JsonNode result = BigqueryRecordConverter.convertRecordValue(data, fields, task);
+    JsonNode result = convert(data, fields);
     assertTrue(result.get("flag").isBoolean());
     assertEquals(true, result.get("flag").asBoolean());
   }
 
   @Test
   public void testConvertIntegerField() throws Exception {
-    PluginTask task = createTask();
     ObjectNode data = OBJECT_MAPPER.createObjectNode();
     data.put("count", "42");
 
     List<BigqueryFieldOption> fields = new ArrayList<>();
     fields.add(createFieldOption("count", "INTEGER"));
 
-    JsonNode result = BigqueryRecordConverter.convertRecordValue(data, fields, task);
+    JsonNode result = convert(data, fields);
     assertEquals(42, result.get("count").asLong());
   }
 
   @Test
   public void testConvertIntegerFieldNative() throws Exception {
-    PluginTask task = createTask();
     ObjectNode data = OBJECT_MAPPER.createObjectNode();
     data.put("count", 42);
 
     List<BigqueryFieldOption> fields = new ArrayList<>();
     fields.add(createFieldOption("count", "INTEGER"));
 
-    JsonNode result = BigqueryRecordConverter.convertRecordValue(data, fields, task);
+    JsonNode result = convert(data, fields);
     assertEquals(42, result.get("count").asLong());
   }
 
   @Test
   public void testConvertFloatField() throws Exception {
-    PluginTask task = createTask();
     ObjectNode data = OBJECT_MAPPER.createObjectNode();
     data.put("value", "3.14");
 
     List<BigqueryFieldOption> fields = new ArrayList<>();
     fields.add(createFieldOption("value", "FLOAT"));
 
-    JsonNode result = BigqueryRecordConverter.convertRecordValue(data, fields, task);
+    JsonNode result = convert(data, fields);
     assertEquals(3.14, result.get("value").asDouble(), 0.001);
   }
 
   @Test
   public void testConvertTimestampField() throws Exception {
-    PluginTask task = createTask();
     ObjectNode data = OBJECT_MAPPER.createObjectNode();
     data.put("created_at", "2020/05/01 12:00:00");
 
     List<BigqueryFieldOption> fields = new ArrayList<>();
     fields.add(createFieldOption("created_at", "TIMESTAMP", "%Y/%m/%d %H:%M:%S"));
 
-    JsonNode result = BigqueryRecordConverter.convertRecordValue(data, fields, task);
+    JsonNode result = convert(data, fields);
     assertEquals("2020-05-01 12:00:00.000000 +00:00", result.get("created_at").asText());
   }
 
   @Test
   public void testConvertDatetimeField() throws Exception {
-    PluginTask task = createTask();
     ObjectNode data = OBJECT_MAPPER.createObjectNode();
     data.put("updated_at", "2020/05/01 12:00:00");
 
     List<BigqueryFieldOption> fields = new ArrayList<>();
     fields.add(createFieldOption("updated_at", "DATETIME", "%Y/%m/%d %H:%M:%S"));
 
-    JsonNode result = BigqueryRecordConverter.convertRecordValue(data, fields, task);
+    JsonNode result = convert(data, fields);
     assertEquals("2020-05-01 12:00:00.000000", result.get("updated_at").asText());
   }
 
   @Test
   public void testConvertDateField() throws Exception {
-    PluginTask task = createTask();
     ObjectNode data = OBJECT_MAPPER.createObjectNode();
     data.put("birth_date", "2020/05/01");
 
     List<BigqueryFieldOption> fields = new ArrayList<>();
     fields.add(createFieldOption("birth_date", "DATE", "%Y/%m/%d"));
 
-    JsonNode result = BigqueryRecordConverter.convertRecordValue(data, fields, task);
+    JsonNode result = convert(data, fields);
     assertEquals("2020-05-01", result.get("birth_date").asText());
   }
 
   @Test
   public void testConvertRepeatedMode() throws Exception {
-    PluginTask task = createTask();
     ObjectNode data = OBJECT_MAPPER.createObjectNode();
     ArrayNode array = OBJECT_MAPPER.createArrayNode();
     array.add("true");
@@ -196,7 +205,7 @@ public class TestBigqueryRecordConverter {
     List<BigqueryFieldOption> fields = new ArrayList<>();
     fields.add(createFieldOptionWithMode("flags", "BOOLEAN", "REPEATED"));
 
-    JsonNode result = BigqueryRecordConverter.convertRecordValue(data, fields, task);
+    JsonNode result = convert(data, fields);
     assertTrue(result.get("flags").isArray());
     assertEquals(true, result.get("flags").get(0).asBoolean());
     assertEquals(false, result.get("flags").get(1).asBoolean());
@@ -204,7 +213,6 @@ public class TestBigqueryRecordConverter {
 
   @Test
   public void testConvertNestedRecord() throws Exception {
-    PluginTask task = createTask();
     ObjectNode inner = OBJECT_MAPPER.createObjectNode();
     inner.put("city", "Tokyo");
     inner.put("zip", "100");
@@ -232,14 +240,13 @@ public class TestBigqueryRecordConverter {
     List<BigqueryFieldOption> fields = new ArrayList<>();
     fields.add(addressOption);
 
-    JsonNode result = BigqueryRecordConverter.convertRecordValue(data, fields, task);
+    JsonNode result = convert(data, fields);
     assertEquals("Tokyo", result.get("address").get("city").asText());
     assertEquals(100, result.get("address").get("zip").asLong());
   }
 
   @Test
   public void testConvertJsonField() throws Exception {
-    PluginTask task = createTask();
     ObjectNode data = OBJECT_MAPPER.createObjectNode();
     ObjectNode jsonValue = OBJECT_MAPPER.createObjectNode();
     jsonValue.put("key", "value");
@@ -249,75 +256,69 @@ public class TestBigqueryRecordConverter {
     List<BigqueryFieldOption> fields = new ArrayList<>();
     fields.add(createFieldOption("metadata", "JSON"));
 
-    JsonNode result = BigqueryRecordConverter.convertRecordValue(data, fields, task);
+    JsonNode result = convert(data, fields);
     assertEquals("value", result.get("metadata").get("key").asText());
     assertEquals(123, result.get("metadata").get("num").asInt());
   }
 
   @Test
   public void testConvertNumericField() throws Exception {
-    PluginTask task = createTask();
     ObjectNode data = OBJECT_MAPPER.createObjectNode();
     data.put("price", 99.99);
 
     List<BigqueryFieldOption> fields = new ArrayList<>();
     fields.add(createFieldOption("price", "NUMERIC"));
 
-    JsonNode result = BigqueryRecordConverter.convertRecordValue(data, fields, task);
+    JsonNode result = convert(data, fields);
     assertEquals(99.99, result.get("price").asDouble(), 0.001);
   }
 
   @Test
   public void testNullInput() {
-    PluginTask task = createTask();
     List<BigqueryFieldOption> fields = new ArrayList<>();
     fields.add(createFieldOption("name", "STRING"));
 
-    JsonNode result = BigqueryRecordConverter.convertRecordValue(null, fields, task);
+    JsonNode result = convert(null, fields);
     assertNull(result);
   }
 
   @Test
   public void testNullNodeInput() {
-    PluginTask task = createTask();
     List<BigqueryFieldOption> fields = new ArrayList<>();
     fields.add(createFieldOption("name", "STRING"));
 
     JsonNode nullNode = OBJECT_MAPPER.nullNode();
-    JsonNode result = BigqueryRecordConverter.convertRecordValue(nullNode, fields, task);
+    JsonNode result = convert(nullNode, fields);
     assertTrue(result.isNull());
   }
 
   @Test
   public void testMissingFieldInData() throws Exception {
-    PluginTask task = createTask();
     ObjectNode data = OBJECT_MAPPER.createObjectNode();
     data.put("other", "value");
 
     List<BigqueryFieldOption> fields = new ArrayList<>();
     fields.add(createFieldOption("name", "STRING"));
 
-    JsonNode result = BigqueryRecordConverter.convertRecordValue(data, fields, task);
+    JsonNode result = convert(data, fields);
     assertEquals("value", result.get("other").asText());
     assertNull(result.get("name"));
   }
 
   @Test
   public void testNullFieldValue() throws Exception {
-    PluginTask task = createTask();
     ObjectNode data = OBJECT_MAPPER.createObjectNode();
     data.putNull("name");
 
     List<BigqueryFieldOption> fields = new ArrayList<>();
     fields.add(createFieldOption("name", "BOOLEAN"));
 
-    JsonNode result = BigqueryRecordConverter.convertRecordValue(data, fields, task);
+    JsonNode result = convert(data, fields);
     assertTrue(result.get("name").isNull());
   }
 
   @Test
   public void testArrayInput() throws Exception {
-    PluginTask task = createTask();
     ObjectNode elem1 = OBJECT_MAPPER.createObjectNode();
     elem1.put("count", "1");
     ObjectNode elem2 = OBJECT_MAPPER.createObjectNode();
@@ -330,7 +331,7 @@ public class TestBigqueryRecordConverter {
     List<BigqueryFieldOption> fields = new ArrayList<>();
     fields.add(createFieldOption("count", "INTEGER"));
 
-    JsonNode result = BigqueryRecordConverter.convertRecordValue(array, fields, task);
+    JsonNode result = convert(array, fields);
     assertTrue(result.isArray());
     assertEquals(1, result.get(0).get("count").asLong());
     assertEquals(2, result.get(1).get("count").asLong());
@@ -346,7 +347,107 @@ public class TestBigqueryRecordConverter {
     List<BigqueryFieldOption> fields = new ArrayList<>();
     fields.add(createFieldOption("created_at", "TIMESTAMP", "%Y/%m/%d %H:%M:%S"));
 
-    JsonNode result = BigqueryRecordConverter.convertRecordValue(data, fields, task);
+    JsonNode result = BigqueryRecordConverter.convertRecordValue(data, fields, factoryOf(task));
     assertEquals("2020-05-01 12:00:00.000000 +09:00", result.get("created_at").asText());
+  }
+
+  // A nested field is read as ruby reads a string column (the same string_converter): the wall
+  // clock of an input with its own offset is kept and the offset swapped for the timezone.
+  @Test
+  public void testConvertTimestampField_keepsTheWallClockOfAnInputWithAnOffset() throws Exception {
+    PluginTask task = createTask("Asia/Tokyo");
+
+    ObjectNode data = OBJECT_MAPPER.createObjectNode();
+    data.put("created_at", "2020/05/01 23:00:00 +0000");
+    data.put("updated_at", "2020/05/01 23:00:00 +0000");
+    data.put("birth_date", "2020/05/01 23:00:00 +0000");
+
+    String format = "%Y/%m/%d %H:%M:%S %z";
+    List<BigqueryFieldOption> fields =
+        Arrays.asList(
+            createFieldOption("created_at", "TIMESTAMP", format),
+            createFieldOption("updated_at", "DATETIME", format),
+            createFieldOption("birth_date", "DATE", format));
+
+    JsonNode result = BigqueryRecordConverter.convertRecordValue(data, fields, factoryOf(task));
+    assertEquals("2020-05-01 23:00:00.000000 +09:00", result.get("created_at").asText());
+    assertEquals("2020-05-01 23:00:00.000000", result.get("updated_at").asText());
+    assertEquals("2020-05-01", result.get("birth_date").asText());
+  }
+
+  // Through the record: ruby's RECORD converter raises for the whole record when a field's
+  // converter does, and so does convertRecordValue(), instead of keeping the value for BigQuery
+  // to reject at load time.
+  @Test
+  public void testConvertRecordValue_rejectsANestedTimeValueThePatternDoesNotRead()
+      throws Exception {
+    ObjectNode data = OBJECT_MAPPER.createObjectNode();
+    data.put("created_at", "not a time");
+
+    List<BigqueryFieldOption> fields =
+        Arrays.asList(createFieldOption("created_at", "TIMESTAMP", "%Y/%m/%d %H:%M:%S"));
+
+    assertThrows(BigqueryTypeCastException.class, () -> convert(data, fields));
+  }
+
+  // As ruby, a DATE is read with Time.parse whether or not timestamp_format is set.
+  @Test
+  public void testConvertDateField_readsTheDateWithoutTimestampFormat() throws Exception {
+    ObjectNode data = OBJECT_MAPPER.createObjectNode();
+    data.put("birth_date", "2020/05/01");
+    data.put("other_date", "01/05/2020");
+
+    List<BigqueryFieldOption> fields =
+        Arrays.asList(
+            createFieldOption("birth_date", "DATE"),
+            createFieldOption("other_date", "DATE", "%Y-%m-%d"));
+
+    JsonNode result = convert(data, fields);
+    assertEquals("2020-05-01", result.get("birth_date").asText());
+    assertEquals("2020-05-01", result.get("other_date").asText());
+  }
+
+  // Ruby's Time.parse and Time.strptime take a String only, so a number, a boolean or an object
+  // in a nested time field is a type-cast error there, not read as its text.
+  @Test
+  public void testConvertTimeField_rejectsANodeThatIsNotText() throws Exception {
+    List<BigqueryFieldOption> fields = Arrays.asList(createFieldOption("d", "DATE"));
+
+    ObjectNode number = OBJECT_MAPPER.createObjectNode();
+    number.put("d", 20200501);
+    BigqueryTypeCastException e =
+        assertThrows(BigqueryTypeCastException.class, () -> convert(number, fields));
+    assertEquals("20200501 cannot be converted to DATE", e.getMessage());
+
+    ObjectNode object = OBJECT_MAPPER.createObjectNode();
+    object.set("d", OBJECT_MAPPER.createObjectNode().put("x", 1));
+    e = assertThrows(BigqueryTypeCastException.class, () -> convert(object, fields));
+    assertEquals("{\"x\":1} cannot be converted to DATE", e.getMessage());
+
+    ObjectNode bool = OBJECT_MAPPER.createObjectNode();
+    bool.put("d", true);
+    assertThrows(BigqueryTypeCastException.class, () -> convert(bool, fields));
+
+    ObjectNode text = OBJECT_MAPPER.createObjectNode();
+    text.put("d", "20200501");
+    assertEquals("2020-05-01", convert(text, fields).get("d").asText());
+  }
+
+  // Only where the value is read: a TIMESTAMP or DATETIME with no timestamp_format is left as it
+  // is, a number included (ruby: `val`), and read with one.
+  @Test
+  public void testConvertTimeField_leavesANumberAsItIsWhenNothingReadsIt() throws Exception {
+    ObjectNode data = OBJECT_MAPPER.createObjectNode();
+    data.put("ts", 1588374000);
+    data.put("dt", 1588374000);
+
+    List<BigqueryFieldOption> asIs =
+        Arrays.asList(createFieldOption("ts", "TIMESTAMP"), createFieldOption("dt", "DATETIME"));
+    JsonNode result = convert(data, asIs);
+    assertEquals(1588374000, result.get("ts").asLong());
+    assertEquals(1588374000, result.get("dt").asLong());
+
+    List<BigqueryFieldOption> read = Arrays.asList(createFieldOption("ts", "TIMESTAMP", "%s"));
+    assertThrows(BigqueryTypeCastException.class, () -> convert(data, read));
   }
 }
