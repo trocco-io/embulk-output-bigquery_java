@@ -1093,6 +1093,56 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
   }
 
   @Test
+  public void testRunReplaceModeRetainsNothingWhenTheDestinationTableDidNotExist()
+      throws Exception {
+    // A first run: there is no destination table when storeCachedSrcFieldsIfNeed() looks, so
+    // there is nothing to retain. That 404 is not a failure, as ruby rescues NotFoundError there.
+    // autoCreate() then creates the destination table, and the run goes on as usual; with no
+    // previous schema, updateTableIfNeed() has nothing to restore and sends no PATCH.
+    try (RequestCursor requests =
+        runWithMockServer(
+            c -> c.set("mode", "replace").set("retain_column_descriptions", true),
+            MockResponses.of(
+                    // the destination, not there yet
+                    errorResponse(404, "Not found: Table project:dataset.table", "notFound"),
+                    datasetResponse(),
+                    tableResponse(),
+                    tableResponse()) // the destination table, created up front
+                .add(loadAttemptResponses("testjob", null))
+                .add(
+                    tableResponseWithNumRows(1),
+                    createCopyJobResponse("testjob"),
+                    waitForCopyJobResponse("testjob"),
+                    tableResponseWithNullableC0(),
+                    deleteResponse())
+                .toArray())) {
+      assertGetTable(requests.next(), "table"); // storeCachedSrcFieldsIfNeed(), table not found
+
+      assertGetDataset(requests.next());
+
+      RecordedRequest createTempTable = requests.next();
+      assertPostTables(createTempTable);
+      String tempTableId = tableIdOf(requestBodyJson(createTempTable), "tableReference");
+      RecordedRequest createTable = requests.next();
+      assertPostTables(createTable);
+      assertEquals("table", tableIdOf(requestBodyJson(createTable), "tableReference"));
+
+      assertLoadAttempt(requests, "testjob");
+
+      assertGetTable(requests.next(), tempTableId); // getTransactionReport()
+
+      assertPostJobs(requests.next());
+
+      assertGetJobStatus(requests.next(), "testjob");
+
+      assertGetTable(requests.next(), "table"); // updateTableIfNeed()
+
+      // No PATCH: the cursor's close() fails on a request that is not consumed.
+      assertDeleteTable(requests.next(), tempTableId);
+    }
+  }
+
+  @Test
   public void testRunReplaceModeDeletesTempTableWhenPathsAreEmpty() throws Exception {
     // With zero input records, BigqueryPageOutput#add() is never called, so no writer is ever
     // registered and no intermediate file gets created: paths.isEmpty() is true, and transaction()

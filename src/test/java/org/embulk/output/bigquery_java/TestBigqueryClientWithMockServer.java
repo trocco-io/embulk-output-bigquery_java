@@ -433,10 +433,10 @@ public class TestBigqueryClientWithMockServer {
   }
 
   // Reproduces a first-run scenario: the destination table doesn't exist yet when
-  // storeCachedSrcFieldsIfNeed() runs (e.g. append mode, where autoCreate() only creates the temp
-  // table), so getTable() 404s and cachedSrcFields stays null. isNeedUpdateTable() is still true
-  // because of column_options[].description alone, so updateTableIfNeed() should still PATCH the
-  // description in once the destination table exists (e.g. created later by the copy job) --
+  // storeCachedSrcFieldsIfNeed() runs (it runs before autoCreate() creates the table), so
+  // getTable() 404s and cachedSrcFields stays null. isNeedUpdateTable() is still true because of
+  // column_options[].description alone, so updateTableIfNeed() should still PATCH the description
+  // in once the destination table exists (created by autoCreate() in the run) --
   // buildPatchSchema()'s column_options[].description path doesn't need cachedSrcFields at all.
   @Test
   public void
@@ -447,8 +447,8 @@ public class TestBigqueryClientWithMockServer {
             server -> updateTableInMode(server, "append", true),
             // storeCachedSrcFieldsIfNeed(): destination table not found yet.
             errorResponse(404, "Not found: Table project:dataset.table", "notFound"),
-            // updateTableIfNeed(): the table now exists (e.g. created by the copy job), with no
-            // description yet.
+            // updateTableIfNeed(): the table now exists (created by autoCreate() in the run), with
+            // no description yet.
             tableResponseWithNullableC0(),
             tableResponseWithSchemaFields("[{\"name\":\"c0\",\"type\":\"STRING\"}]"))) {
       assertGetTable(requests.next(), "table"); // storeCachedSrcFieldsIfNeed(), table not found
