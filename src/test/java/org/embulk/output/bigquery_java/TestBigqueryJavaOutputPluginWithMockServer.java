@@ -813,6 +813,58 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
   }
 
   @Test
+  public void testRunReplaceModeWithAPartitionDecoratorAndAPlainTempTable() throws Exception {
+    // The DAY default belongs to the task, as in ruby, not to each decorated name: a temp_table
+    // configured without the decorator is partitioned by DAY too, like the table it is copied to.
+    try (RequestCursor requests =
+        runWithMockServer(
+            c ->
+                c.set("mode", "replace")
+                    .set("table", "table$20160929")
+                    .set("temp_table", "my_temp"),
+            MockResponses.of(datasetResponse(), tableResponse(), tableResponse())
+                .add(loadAttemptResponses("testjob", null))
+                .add(
+                    tableResponseWithNumRows(1),
+                    createCopyJobResponse("testjob"),
+                    waitForCopyJobResponse("testjob"),
+                    tableResponse(),
+                    deleteResponse())
+                .toArray())) {
+      assertGetDataset(requests.next());
+
+      RecordedRequest createTempTable = requests.next();
+      assertPostTables(createTempTable);
+      JSONObject tempTable = requestBodyJson(createTempTable);
+      assertEquals("my_temp", tableIdOf(tempTable, "tableReference"));
+      assertEquals("DAY", tempTable.getJSONObject("timePartitioning").getString("type"));
+
+      RecordedRequest createDestination = requests.next();
+      assertPostTables(createDestination);
+      JSONObject destination = requestBodyJson(createDestination);
+      assertEquals("table", tableIdOf(destination, "tableReference"));
+      assertEquals("DAY", destination.getJSONObject("timePartitioning").getString("type"));
+
+      RecordedRequest openUpload = assertLoadAttempt(requests, "testjob").openUpload;
+      assertEquals("my_temp", tableIdOf(jobConfig(openUpload, "load"), "destinationTable"));
+
+      assertGetTable(requests.next(), "my_temp"); // getTransactionReport()
+
+      RecordedRequest createJob = requests.next();
+      assertPostJobs(createJob);
+      JSONObject copyConfig = jobConfig(createJob, "copy");
+      assertEquals("my_temp", firstSourceTableId(copyConfig));
+      assertEquals("table$20160929", tableIdOf(copyConfig, "destinationTable"));
+
+      assertGetJobStatus(requests.next(), "testjob");
+
+      assertGetTable(requests.next(), "table"); // updateTableIfNeed()
+
+      assertDeleteTable(requests.next(), "my_temp");
+    }
+  }
+
+  @Test
   public void testRunExpandsStrftimeInTableName() throws Exception {
     // table: table_%Y%m%d is expanded to the current date before any BigQuery request is made
     // (BigqueryTaskBuilder.build()), so every reference to the destination table in the recorded
