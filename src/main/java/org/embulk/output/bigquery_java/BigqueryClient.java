@@ -292,6 +292,8 @@ public class BigqueryClient {
     return jobLocation;
   }
 
+  // The table itself: a partition decorator on the name is removed first, as ruby's get_table
+  // does. Null when there is no such table.
   public Table getTable(String table) {
     return getTable(table, destinationDataset);
   }
@@ -301,6 +303,20 @@ public class BigqueryClient {
   }
 
   private Table getTable(String table, String dataset, String project) {
+    return getTableOrPartition(BigqueryUtil.chompPartitionDecorator(table), dataset, project);
+  }
+
+  // The name as it is given, as ruby's get_table_or_partition: with a partition decorator, the
+  // answer is about that partition (its rows, not the table's). See deleteTableOrPartition().
+  public Table getTableOrPartition(String table) {
+    return getTableOrPartition(table, destinationDataset);
+  }
+
+  private Table getTableOrPartition(String table, String dataset) {
+    return getTableOrPartition(table, dataset, destinationProject);
+  }
+
+  private Table getTableOrPartition(String table, String dataset, String project) {
     return bigquery.getTable(TableId.of(project, dataset, table));
   }
 
@@ -312,9 +328,15 @@ public class BigqueryClient {
     createTableIfNotExist(table, dataset, destinationProject);
   }
 
-  private void createTableIfNotExist(String table, String dataset, String project) {
+  private void createTableIfNotExist(String srcTable, String dataset, String project) {
+    String table = srcTable;
+
     StandardTableDefinition.Builder tableDefinitionBuilder = StandardTableDefinition.newBuilder();
     tableDefinitionBuilder.setSchema(buildSchema(schema, columnOptions));
+    if (BigqueryUtil.hasPartitionDecorator(table)) {
+      table = BigqueryUtil.chompPartitionDecorator(table);
+      tableDefinitionBuilder.setTimePartitioning(TimePartitioning.of(TimePartitioning.Type.DAY));
+    }
     if (task.getTimePartitioning().isPresent()) {
       tableDefinitionBuilder.setTimePartitioning(
           buildTimePartitioning(task.getTimePartitioning().get()));
@@ -369,7 +391,10 @@ public class BigqueryClient {
     try {
       bigquery.update(
           TableInfo.newBuilder(
-                  TableId.of(destinationProject, destinationDataset, targetTable),
+                  TableId.of(
+                      destinationProject,
+                      destinationDataset,
+                      BigqueryUtil.chompPartitionDecorator(targetTable)),
                   StandardTableDefinition.newBuilder().setSchema(patchSchema).build())
               .build());
     } catch (BigQueryException e) {
@@ -409,7 +434,10 @@ public class BigqueryClient {
     try {
       bigquery.update(
           TableInfo.newBuilder(
-                  TableId.of(destinationProject, destinationDataset, targetTable),
+                  TableId.of(
+                      destinationProject,
+                      destinationDataset,
+                      BigqueryUtil.chompPartitionDecorator(targetTable)),
                   StandardTableDefinition.newBuilder().setSchema(clearedSchema).build())
               .build());
     } catch (BigQueryException e) {

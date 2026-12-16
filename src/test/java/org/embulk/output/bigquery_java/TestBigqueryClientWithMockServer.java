@@ -84,6 +84,7 @@ import org.embulk.spi.type.Types;
 import org.embulk.test.TestingEmbulk;
 import org.embulk.util.config.ConfigMapper;
 import org.embulk.util.config.ConfigMapperFactory;
+import org.json.JSONObject;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -201,22 +202,88 @@ public class TestBigqueryClientWithMockServer {
   }
 
   @Test
-  public void testCreateTableIfNotExistPassesThroughPartitionDecoratorInTableName()
+  public void testCreateTableIfNotExistStripsPartitionDecoratorAndSetsDayPartitioning()
       throws Exception {
-    // Ruby strips the partition decorator (`$YYYYMMDD`) from the table name before creating a
-    // temp table for it, so decorated destination tables work there. Java passes the table name
-    // through as-is, so BigQuery rejects the decorator as part of a table ID and this fails.
-    // TODO: strip the partition decorator from the table name before creating the table, like
-    // ruby does, instead of passing it through and letting BigQuery reject it.
+    // Matches ruby: strip the partition decorator (`$YYYYMMDD`) from the table name before
+    // creating the table, so decorated destination tables work instead of BigQuery rejecting the
+    // decorator as part of the table ID; default to DAY time partitioning since a decorator only
+    // makes sense on a day-partitioned table.
     try (RequestCursor requests =
-        runWithMockServerExpectingFailure(
-            BigqueryException.class,
-            "(?s).*failed to create table.*",
+        runWithMockServer(
             server -> buildTestHostClient(server).createTableIfNotExist("table$20160929"),
-            errorResponse(400, "Invalid table ID", "invalid"))) {
+            tableResponse())) {
       RecordedRequest request = requests.next();
       assertPostTables(request);
-      assertEquals("table$20160929", tableIdOf(requestBodyJson(request), "tableReference"));
+      JSONObject body = requestBodyJson(request);
+      assertEquals("table", tableIdOf(body, "tableReference"));
+      assertEquals("DAY", body.getJSONObject("timePartitioning").getString("type"));
+    }
+  }
+
+  @Test
+  public void testCreateTableIfNotExistWithDecoratorKeepsExplicitTimePartitioning()
+      throws Exception {
+    // An explicit time_partitioning config still wins over the DAY default the decorator implies
+    // (matching ruby's `task['time_partitioning'] ||= {'type' => 'DAY'}`).
+    try (RequestCursor requests =
+        runWithMockServer(
+            server ->
+                buildTestHostClient(
+                        server,
+                        c -> c.set("time_partitioning", embulk.newConfig().set("type", "MONTH")))
+                    .createTableIfNotExist("table$20160929"),
+            tableResponse())) {
+      JSONObject body = requestBodyJson(requests.next());
+      assertEquals("table", tableIdOf(body, "tableReference"));
+      assertEquals("MONTH", body.getJSONObject("timePartitioning").getString("type"));
+    }
+  }
+
+  @Test
+  public void testGetTableStripsPartitionDecoratorFromRequestPath() throws Exception {
+    try (RequestCursor requests =
+        runWithMockServer(
+            server -> buildTestHostClient(server).getTable("table$20160929"), tableResponse())) {
+      assertGetTable(requests.next(), "table");
+    }
+  }
+
+  @Test
+  public void testGetTableOrPartitionKeepsPartitionDecoratorInRequestPath() throws Exception {
+    try (RequestCursor requests =
+        runWithMockServer(
+            server -> buildTestHostClient(server).getTableOrPartition("table$20160929"),
+            tableResponse())) {
+      assertGetTable(requests.next(), "table$20160929");
+    }
+  }
+
+  @Test
+  public void testUpdateTableIfNeedStripsPartitionDecoratorFromPatchRequest() throws Exception {
+    // updateTableIfNeed()'s GET (via getTable()) already strips the decorator; the PATCH request
+    // it issues afterward must too, matching ruby's patch_table(), which chomps the decorator
+    // separately for its own client.patch_table(...) call (not just for the GET it does first).
+    try (RequestCursor requests =
+        runWithMockServer(
+            server -> {
+              BigqueryClient client =
+                  buildTestHostClient(
+                      server,
+                      c ->
+                          c.set("mode", "replace")
+                              .set("table", "table$20160929")
+                              .set("retain_column_descriptions", true));
+              client.storeCachedSrcFieldsIfNeed();
+              client.updateTableIfNeed();
+            },
+            tableResponseWithOldDescriptionAndPolicyTag(), // storeCachedSrcFieldsIfNeed():
+            tableResponseWithNullableC0(), // updateTableIfNeed():
+            tableResponseWithSchemaFields("[{\"name\":\"c0\",\"type\":\"STRING\"}]"))) {
+      assertGetTable(requests.next(), "table"); // storeCachedSrcFieldsIfNeed()
+
+      assertGetTable(requests.next(), "table"); // updateTableIfNeed()
+
+      assertPatchTable(requests.next(), "table");
     }
   }
 

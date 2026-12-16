@@ -278,7 +278,7 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
             c -> c.set("mode", "append"),
             RuntimeException.class,
             "(?s).*ABORT: `num_input_rows \\(1\\)` and `num_output_rows \\(0\\)` does not match.*",
-            MockResponses.of(datasetResponse(), tableResponse())
+            MockResponses.of(datasetResponse(), tableResponse(), tableResponse())
                 .add(loadAttemptResponses("testjob", null))
                 .add(tableResponse(), deleteResponse())
                 .toArray())) {
@@ -286,6 +286,7 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
       RecordedRequest createTempTable = requests.next();
       assertPostTables(createTempTable);
       String tempTableId = tableIdOf(requestBodyJson(createTempTable), "tableReference");
+      assertPostTables(requests.next()); // the destination table, created up front
       assertLoadAttempt(requests, "testjob");
       assertGetTable(requests.next(), tempTableId); // getTransactionReport()
       assertDeleteTable(requests.next(), tempTableId);
@@ -302,7 +303,7 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
             c -> c.set("mode", "append"),
             RuntimeException.class,
             "(?s).*BigqueryException: Table project:dataset\\.\\S+ is not found.*",
-            MockResponses.of(datasetResponse(), tableResponse())
+            MockResponses.of(datasetResponse(), tableResponse(), tableResponse())
                 .add(loadAttemptResponses("testjob", null))
                 .add(errorResponse(404, "Not found: Table", "notFound"), deleteResponse())
                 .toArray())) {
@@ -310,6 +311,7 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
       RecordedRequest createTempTable = requests.next();
       assertPostTables(createTempTable);
       String tempTableId = tableIdOf(requestBodyJson(createTempTable), "tableReference");
+      assertPostTables(requests.next()); // the destination table, created up front
       assertLoadAttempt(requests, "testjob");
       assertGetTable(requests.next(), tempTableId); // getTransactionReport()
       assertDeleteTable(requests.next(), tempTableId);
@@ -489,12 +491,14 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
             "(?s).*boom: close failed.*",
             datasetResponse(),
             tableResponse(),
+            tableResponse(), // the destination table, created up front
             deleteResponse())) {
       assertGetDataset(requests.next());
 
       RecordedRequest createTempTable = requests.next();
       assertPostTables(createTempTable);
       String tempTableId = tableIdOf(requestBodyJson(createTempTable), "tableReference");
+      assertPostTables(requests.next()); // the destination table, created up front
 
       assertDeleteTable(requests.next(), tempTableId);
     }
@@ -516,11 +520,13 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
             "(?s).*boom: close failed.*",
             datasetResponse(),
             tableResponse(),
+            tableResponse(), // the destination table, created up front
             errorResponse(400, "boom-delete", "invalid"))) {
       assertGetDataset(requests.next());
 
       RecordedRequest createTempTable = requests.next();
       assertPostTables(createTempTable);
+      assertPostTables(requests.next()); // the destination table, created up front
       assertDeleteTable(
           requests.next(), tableIdOf(requestBodyJson(createTempTable), "tableReference"));
     }
@@ -547,11 +553,13 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
             "(?s).*boom: (first|second).*",
             datasetResponse(),
             tableResponse(),
+            tableResponse(), // the destination table, created up front
             deleteResponse())) {
       assertGetDataset(requests.next());
 
       RecordedRequest createTempTable = requests.next();
       assertPostTables(createTempTable);
+      assertPostTables(requests.next()); // the destination table, created up front
       assertDeleteTable(
           requests.next(), tableIdOf(requestBodyJson(createTempTable), "tableReference"));
     } finally {
@@ -591,11 +599,13 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
             },
             datasetResponse(),
             tableResponse(),
+            tableResponse(), // the destination table, created up front
             deleteResponse())) {
       assertGetDataset(requests.next());
 
       RecordedRequest createTempTable = requests.next();
       assertPostTables(createTempTable);
+      assertPostTables(requests.next()); // the destination table, created up front
       assertDeleteTable(
           requests.next(), tableIdOf(requestBodyJson(createTempTable), "tableReference"));
     } finally {
@@ -662,7 +672,7 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
     try (RequestCursor requests =
         runWithMockServer(
             c -> c.set("mode", "append"),
-            MockResponses.of(datasetResponse(), tableResponse())
+            MockResponses.of(datasetResponse(), tableResponse(), tableResponse())
                 .add(loadAttemptResponses("testjob", null))
                 .add(
                     tableResponseWithNumRows(1),
@@ -677,6 +687,11 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
       assertPostTables(createTempTable);
       String tempTableId = tableIdOf(requestBodyJson(createTempTable), "tableReference");
       assertMatches(tempTableId, "LOAD_TEMP_.*_table");
+
+      // autoCreate() creates the destination table too, as ruby does.
+      RecordedRequest createDestination = requests.next();
+      assertPostTables(createDestination);
+      assertEquals("table", tableIdOf(requestBodyJson(createDestination), "tableReference"));
 
       RecordedRequest openUpload = assertLoadAttempt(requests, "testjob").openUpload;
       assertEquals(tempTableId, tableIdOf(jobConfig(openUpload, "load"), "destinationTable"));
@@ -703,7 +718,7 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
     try (RequestCursor requests =
         runWithMockServer(
             c -> c.set("mode", "replace"),
-            MockResponses.of(datasetResponse(), tableResponse())
+            MockResponses.of(datasetResponse(), tableResponse(), tableResponse())
                 .add(loadAttemptResponses("testjob", null))
                 .add(
                     tableResponseWithNumRows(1),
@@ -718,6 +733,11 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
       assertPostTables(createTempTable);
       String tempTableId = tableIdOf(requestBodyJson(createTempTable), "tableReference");
       assertMatches(tempTableId, "LOAD_TEMP_.*_table");
+
+      // autoCreate() creates the destination table too, as ruby does.
+      RecordedRequest createDestination = requests.next();
+      assertPostTables(createDestination);
+      assertEquals("table", tableIdOf(requestBodyJson(createDestination), "tableReference"));
 
       RecordedRequest openUpload = assertLoadAttempt(requests, "testjob").openUpload;
       assertEquals(tempTableId, tableIdOf(jobConfig(openUpload, "load"), "destinationTable"));
@@ -740,6 +760,59 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
   }
 
   @Test
+  public void testRunReplaceModeWithAPartitionDecorator() throws Exception {
+    // As in ruby, the tables API gets the table names without the decorator, and a table created
+    // for a decorated name is partitioned by DAY; the load and the copy keep the decorator, so
+    // they write the one partition.
+    try (RequestCursor requests =
+        runWithMockServer(
+            c -> c.set("mode", "replace").set("table", "table$20160929"),
+            MockResponses.of(datasetResponse(), tableResponse(), tableResponse())
+                .add(loadAttemptResponses("testjob", null))
+                .add(
+                    tableResponseWithNumRows(1),
+                    createCopyJobResponse("testjob"),
+                    waitForCopyJobResponse("testjob"),
+                    tableResponse(),
+                    deleteResponse())
+                .toArray())) {
+      assertGetDataset(requests.next());
+
+      RecordedRequest createTempTable = requests.next();
+      assertPostTables(createTempTable);
+      JSONObject tempTable = requestBodyJson(createTempTable);
+      String tempTableId = tableIdOf(tempTable, "tableReference");
+      assertMatches(tempTableId, "LOAD_TEMP_.*_table");
+      assertEquals("DAY", tempTable.getJSONObject("timePartitioning").getString("type"));
+
+      RecordedRequest createDestination = requests.next();
+      assertPostTables(createDestination);
+      JSONObject destination = requestBodyJson(createDestination);
+      assertEquals("table", tableIdOf(destination, "tableReference"));
+      assertEquals("DAY", destination.getJSONObject("timePartitioning").getString("type"));
+
+      RecordedRequest openUpload = assertLoadAttempt(requests, "testjob").openUpload;
+      assertEquals(
+          tempTableId + "$20160929", tableIdOf(jobConfig(openUpload, "load"), "destinationTable"));
+
+      // getTransactionReport() counts the rows of the partition that was loaded, as ruby does.
+      assertGetTable(requests.next(), tempTableId + "$20160929");
+
+      RecordedRequest createJob = requests.next();
+      assertPostJobs(createJob);
+      JSONObject copyConfig = jobConfig(createJob, "copy");
+      assertEquals(tempTableId + "$20160929", firstSourceTableId(copyConfig));
+      assertEquals("table$20160929", tableIdOf(copyConfig, "destinationTable"));
+
+      assertGetJobStatus(requests.next(), "testjob");
+
+      assertGetTable(requests.next(), "table"); // updateTableIfNeed()
+
+      assertDeleteTable(requests.next(), tempTableId);
+    }
+  }
+
+  @Test
   public void testRunExpandsStrftimeInTableName() throws Exception {
     // table: table_%Y%m%d is expanded to the current date before any BigQuery request is made
     // (BigqueryTaskBuilder.build()), so every reference to the destination table in the recorded
@@ -747,7 +820,7 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
     try (RequestCursor requests =
         runWithMockServer(
             c -> c.set("mode", "replace").set("table", "table_%Y%m%d"),
-            MockResponses.of(datasetResponse(), tableResponse())
+            MockResponses.of(datasetResponse(), tableResponse(), tableResponse())
                 .add(loadAttemptResponses("testjob", null))
                 .add(
                     tableResponseWithNumRows(1),
@@ -761,6 +834,7 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
       RecordedRequest createTempTable = requests.next();
       assertPostTables(createTempTable);
       String tempTableId = tableIdOf(requestBodyJson(createTempTable), "tableReference");
+      assertPostTables(requests.next()); // the destination table, created up front
       assertMatches(tempTableId, "LOAD_TEMP_.*_table_\\d{8}");
 
       RecordedRequest openUpload = assertLoadAttempt(requests, "testjob").openUpload;
@@ -785,7 +859,7 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
   @Test
   public void testRunReplaceModeRestoresRetainedDescriptionAndPolicyTags() throws Exception {
     // With retain_column_descriptions/retain_column_policy_tags on, isNeedUpdateTable() is true:
-    // storeCachedSrcFieldsIfNeed() GETs the (pre-existing) destination table right after autoCreate
+    // storeCachedSrcFieldsIfNeed() GETs the (pre-existing) destination table before autoCreate
     // creates the temp table, and updateTableIfNeed() PATCHes the destination afterward (before the
     // temp table delete) to restore the cached description/policy tag onto its post-replace schema.
     //
@@ -801,9 +875,10 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
                     .set("retain_column_descriptions", true)
                     .set("retain_column_policy_tags", true),
             MockResponses.of(
+                    tableResponseWithOldDescriptionAndPolicyTag(), // the destination, as it was
                     datasetResponse(),
                     tableResponse(),
-                    tableResponseWithOldDescriptionAndPolicyTag())
+                    tableResponse()) // the destination table, created up front
                 .add(loadAttemptResponses("testjob", null))
                 .add(
                     tableResponseWithNumRows(1),
@@ -817,14 +892,15 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
                     tableResponse(),
                     deleteResponse())
                 .toArray())) {
+      assertGetTable(requests.next(), "table"); // storeCachedSrcFieldsIfNeed()
+
       assertGetDataset(requests.next());
 
       RecordedRequest createTempTable = requests.next();
       assertPostTables(createTempTable);
       String tempTableId = tableIdOf(requestBodyJson(createTempTable), "tableReference");
+      assertPostTables(requests.next()); // the destination table, created up front
       assertMatches(tempTableId, "LOAD_TEMP_.*_table");
-
-      assertGetTable(requests.next(), "table"); // storeCachedSrcFieldsIfNeed()
 
       RecordedRequest openUpload = assertLoadAttempt(requests, "testjob").openUpload;
       assertEquals(tempTableId, tableIdOf(jobConfig(openUpload, "load"), "destinationTable"));
@@ -883,9 +959,10 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
                 + " so the table table is left as it was: failed to update table"
                 + " .*LOAD_TEMP_.*_table.*Access Denied.*",
             MockResponses.of(
+                    tableResponseWithOldDescriptionAndPolicyTag(), // the destination, as it was
                     datasetResponse(),
                     tableResponse(),
-                    tableResponseWithOldDescriptionAndPolicyTag())
+                    tableResponse()) // the destination table, created up front
                 .add(loadAttemptResponses("testjob", null))
                 .add(
                     tableResponseWithNumRows(1),
@@ -893,13 +970,14 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
                     errorResponse(403, "Access Denied", "accessDenied"),
                     deleteResponse())
                 .toArray())) {
+      assertGetTable(requests.next(), "table"); // storeCachedSrcFieldsIfNeed()
+
       assertGetDataset(requests.next());
 
       RecordedRequest createTempTable = requests.next();
       assertPostTables(createTempTable);
       String tempTableId = tableIdOf(requestBodyJson(createTempTable), "tableReference");
-
-      assertGetTable(requests.next(), "table"); // storeCachedSrcFieldsIfNeed()
+      assertPostTables(requests.next()); // the destination table, created up front
 
       assertLoadAttempt(requests, "testjob");
 
@@ -928,7 +1006,7 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
             c -> c.set("mode", "replace").set("retries", 1),
             RuntimeException.class,
             "(?s).*failed during waiting a Load job get_job\\(load-job-1.*",
-            MockResponses.of(datasetResponse(), tableResponse())
+            MockResponses.of(datasetResponse(), tableResponse(), tableResponse())
                 .add(loadAttemptResponses("load-job-1", "internalError"))
                 .add(loadAttemptResponses("load-job-2", "internalError"))
                 .add(deleteResponse())
@@ -938,6 +1016,7 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
       RecordedRequest createTempTable = requests.next();
       assertPostTables(createTempTable);
       String tempTableId = tableIdOf(requestBodyJson(createTempTable), "tableReference");
+      assertPostTables(requests.next()); // the destination table, created up front
 
       assertLoadAttempt(requests, "load-job-1");
 
@@ -959,10 +1038,11 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
             RuntimeException.class,
             "(?s).*boom.*",
             MockResponses.of(
+                    // storeCachedSrcFieldsIfNeed() (retain_column_descriptions is on)
+                    tableResponse(),
                     datasetResponse(),
                     tableResponse(),
-                    // storeCachedSrcFieldsIfNeed() (retain_column_descriptions is on)
-                    tableResponse())
+                    tableResponse()) // the destination table, created up front
                 .add(loadAttemptResponses("testjob", null))
                 .add(
                     tableResponseWithNumRows(1),
@@ -973,13 +1053,14 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
                     // delete temp table (finally)
                     errorResponse(400, "boom", "invalid"))
                 .toArray())) {
+      assertGetTable(requests.next(), "table"); // storeCachedSrcFieldsIfNeed()
+
       assertGetDataset(requests.next());
 
       RecordedRequest createTempTable = requests.next();
       assertPostTables(createTempTable);
       String tempTableId = tableIdOf(requestBodyJson(createTempTable), "tableReference");
-
-      assertGetTable(requests.next(), "table"); // storeCachedSrcFieldsIfNeed()
+      assertPostTables(requests.next()); // the destination table, created up front
 
       assertLoadAttempt(requests, "testjob");
 
@@ -996,29 +1077,18 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
   }
 
   @Test
-  public void testRunReplaceModeStillDeletesTempTableWhenStoreCachedSrcFieldsIfNeedFails()
+  public void testRunReplaceModeCreatesNothingWhenStoreCachedSrcFieldsIfNeedFails()
       throws Exception {
-    // storeCachedSrcFieldsIfNeed() runs first inside the (now widened) try block, right after
-    // autoCreate() creates the temp table. Even when it fails outright, the temp table delete in
-    // finally still runs, guaranteeing cleanup.
+    // storeCachedSrcFieldsIfNeed() runs before autoCreate(), as ruby reads the destination table
+    // when it makes its client. When it fails outright, no table has been created yet, so there
+    // is nothing to clean up: the run ends on that one request.
     try (RequestCursor requests =
         runWithMockServerExpectingFailure(
             c -> c.set("mode", "replace").set("retain_column_descriptions", true),
             RuntimeException.class,
             "(?s).*boom.*",
-            datasetResponse(),
-            tableResponse(),
-            errorResponse(400, "boom", "invalid"), // storeCachedSrcFieldsIfNeed()
-            deleteResponse())) {
-      assertGetDataset(requests.next());
-
-      RecordedRequest createTempTable = requests.next();
-      assertPostTables(createTempTable);
-      String tempTableId = tableIdOf(requestBodyJson(createTempTable), "tableReference");
-
+            errorResponse(400, "boom", "invalid"))) { // storeCachedSrcFieldsIfNeed()
       assertGetTable(requests.next(), "table"); // storeCachedSrcFieldsIfNeed(), fails with "boom"
-
-      assertDeleteTable(requests.next(), tempTableId);
     }
   }
 
@@ -1037,6 +1107,7 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
             Collections.singletonList("c0:string"),
             datasetResponse(),
             tableResponse(),
+            tableResponse(), // the destination table, created up front
             tableResponse(),
             deleteResponse())) {
       assertGetDataset(requests.next());
@@ -1044,6 +1115,7 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
       RecordedRequest createTempTable = requests.next();
       assertPostTables(createTempTable);
       String tempTableId = tableIdOf(requestBodyJson(createTempTable), "tableReference");
+      assertPostTables(requests.next()); // the destination table, created up front
       assertMatches(tempTableId, "LOAD_TEMP_.*_table");
 
       RecordedRequest createTable = requests.next();
@@ -1091,6 +1163,35 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
       JSONObject loadConfig = jobConfig(openUpload, "load");
       assertEquals("table", tableIdOf(loadConfig, "destinationTable"));
       assertEquals("WRITE_APPEND", loadConfig.getString("writeDisposition"));
+
+      assertGetTable(requests.next(), "table"); // updateTableIfNeed()
+    }
+  }
+
+  @Test
+  public void testRunDeleteInAdvanceModeWithAPartitionDecorator() throws Exception {
+    // The delete keeps the decorator, so only that partition goes; the table is then created
+    // under its name without the decorator (a 409 when it is there already is ignored), and the
+    // load writes the partition.
+    try (RequestCursor requests =
+        runWithMockServer(
+            c -> c.set("mode", "delete_in_advance").set("table", "table$20160929"),
+            MockResponses.of(datasetResponse(), deleteResponse(), tableResponse())
+                .add(loadAttemptResponses("testjob", null))
+                .add(tableResponse())
+                .toArray())) {
+      assertGetDataset(requests.next());
+
+      assertDeleteTable(requests.next(), "table$20160929");
+
+      RecordedRequest createTable = requests.next();
+      assertPostTables(createTable);
+      JSONObject created = requestBodyJson(createTable);
+      assertEquals("table", tableIdOf(created, "tableReference"));
+      assertEquals("DAY", created.getJSONObject("timePartitioning").getString("type"));
+
+      RecordedRequest openUpload = assertLoadAttempt(requests, "testjob").openUpload;
+      assertEquals("table$20160929", tableIdOf(jobConfig(openUpload, "load"), "destinationTable"));
 
       assertGetTable(requests.next(), "table"); // updateTableIfNeed()
     }
