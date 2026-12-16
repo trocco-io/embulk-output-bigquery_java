@@ -150,7 +150,8 @@ NOTE: BigQuery does not support replacing (actually, copying into) a non-partiti
 
 This is not transactional either: the data is loaded straight into the destination table in parallel, so if a load fails, the table is left recreated with the rows of the loads that did succeed.
 
-With a partition decorator on `table` (such as `table_name$20160929`), only that partition is deleted, and the table is created if it does not exist.
+With a partition decorator on `table` (such as `table_name$20160929`), only that partition is deleted.
+The table is created if it does not exist.
 
 ##### merge
 
