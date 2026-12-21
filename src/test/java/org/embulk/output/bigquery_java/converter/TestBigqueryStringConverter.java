@@ -630,4 +630,153 @@ public class TestBigqueryStringConverter {
 
     assertEquals("2020-05-01 00:00:00.000000 +09:00", node.get("key").asText());
   }
+  // The option of a RECORD column "key" with no fields.
+  private BigqueryColumnOption recordOfNoFields() {
+    ConfigSource option = embulk.newConfig().set("name", "key").set("type", "RECORD");
+    return CONFIG_MAPPER.map(option, BigqueryColumnOption.class);
+  }
+
+  private static void assertNotARecord(String src, BigqueryColumnOption option) {
+    ObjectNode node = BigqueryUtil.getObjectMapper().createObjectNode();
+    BigqueryTypeCastException e =
+        assertThrows(
+            src, BigqueryTypeCastException.class, () -> convert(node, src, RECORD, option));
+    assertTrue(e.getMessage(), e.getMessage().startsWith(src + " cannot be converted to RECORD"));
+  }
+
+  // ruby's JSON.parse reads one object or one array and nothing else.
+  @Test
+  public void testConvertStringToRecord_readsOneObjectOrArrayAndNothingElse() {
+    ObjectNode node = BigqueryUtil.getObjectMapper().createObjectNode();
+    convert(node, " {\"a\":1} \n", RECORD, recordOfNoFields());
+    assertEquals("{\"key\":{\"a\":1}}", node.toString());
+    convert(node, "[1,{\"a\":2}]", RECORD, recordOfNoFields());
+    assertEquals("{\"key\":[1,{\"a\":2}]}", node.toString());
+
+    for (String src :
+        new String[] {
+          "5", "1.5", "\"a\"", "true", "null", "", " ", "{\"a\":1}{\"b\":2}", "{\"a\":1} x", "[1]1"
+        }) {
+      assertNotARecord(src, recordOfNoFields());
+      assertNotARecord(src, recordOf(timestampField()));
+    }
+  }
+
+  // A comment is a blank to ruby's parser, when it ends.
+  @Test
+  public void testConvertStringToRecord_readsOverAComment() {
+    ObjectNode node = BigqueryUtil.getObjectMapper().createObjectNode();
+    convert(node, "/* c */ {\"v\": /* d */ 1} // e\n", RECORD, recordOfNoFields());
+    assertEquals("{\"key\":{\"v\":1}}", node.toString());
+    convert(node, "{ // c\r \"v\":1\n}", RECORD, recordOfNoFields());
+    assertEquals("{\"key\":{}}", node.toString());
+    convert(node, "{\"v\":\"a // b /* c \\\" */\"}", RECORD, recordOfNoFields());
+    assertEquals("{\"key\":{\"v\":\"a // b /* c \\\" */\"}}", node.toString());
+
+    assertNotARecord("{\"v\":1} // c", recordOfNoFields());
+    assertNotARecord("{\"v\":1} // c\r", recordOfNoFields());
+    assertNotARecord("{\"v\":1} /* c", recordOfNoFields());
+    assertNotARecord("{\"v\":1} /*/", recordOfNoFields());
+    assertNotARecord("# c\n{\"v\":1}", recordOfNoFields());
+    assertNotARecord("{\"v\":1/**/2}", recordOfNoFields());
+  }
+
+  @Test
+  public void testConvertStringToRecord_refusesHalfOfASurrogatePair() {
+    ObjectNode node = BigqueryUtil.getObjectMapper().createObjectNode();
+    convert(node, "{\"v\":\"\\ud83d\\ude04\"}", RECORD, recordOfNoFields());
+    assertEquals(new String(Character.toChars(0x1F604)), node.get("key").get("v").textValue());
+
+    assertNotARecord("{\"v\":\"\\ud83d\"}", recordOfNoFields());
+    assertNotARecord("{\"v\":\"\\ude04\\ud83d\"}", recordOfNoFields());
+    assertNotARecord("{\"\\ud83d\":1}", recordOfNoFields());
+    assertNotARecord("{\"w\":[{\"x\":\"a\\ude04z\"}]}", recordOfNoFields());
+  }
+
+  // A number too large for a double is an infinity to ruby too, which then fails to write it.
+  @Test
+  public void testConvertStringToRecord_refusesANumberTooLargeToWrite() {
+    BigqueryColumnOption ofAString =
+        recordOf(embulk.newConfig().set("name", "v").set("type", "STRING"));
+    BigqueryColumnOption ofAnInteger =
+        recordOf(embulk.newConfig().set("name", "v").set("type", "INTEGER"));
+    for (String src :
+        new String[] {"{\"v\":1e400}", "{\"v\":-1e400}", "{\"w\":[{\"x\":1e400}]}", "[1e400]"}) {
+      assertNotARecord(src, recordOfNoFields());
+      assertNotARecord(src, ofAString);
+    }
+    assertNotARecord("{\"v\":1e400}", ofAnInteger);
+
+    ObjectNode node = BigqueryUtil.getObjectMapper().createObjectNode();
+    convert(node, "{\"v\":1e-400}", RECORD, recordOfNoFields());
+    assertEquals("{\"key\":{\"v\":0.0}}", node.toString());
+
+    // A NUMERIC field makes a text of it, as ruby does, for BigQuery to refuse.
+    BigqueryColumnOption ofANumeric =
+        recordOf(embulk.newConfig().set("name", "v").set("type", "NUMERIC"));
+    convert(node, "{\"v\":1e400}", RECORD, ofANumeric);
+    assertEquals("{\"key\":{\"v\":\"Infinity\"}}", node.toString());
+  }
+  // ruby's parser drops a backslash before a character that makes no escape with it.
+  @Test
+  public void testConvertStringToRecord_dropsABackslashThatEscapesNothing() {
+    ObjectNode node = BigqueryUtil.getObjectMapper().createObjectNode();
+    convert(node, "{\"v\":\"it\\'s C:\\Users \\q\\0\"}", RECORD, recordOfNoFields());
+    assertEquals("it's C:Users q0", node.get("key").get("v").textValue());
+    convert(node, "{\"a\\qb\":\"\\\\\\/\\n\"}", RECORD, recordOfNoFields());
+    assertEquals("\\/\n", node.get("key").get("aqb").textValue());
+
+    assertNotARecord("{\"v\":\"\\\t\"}", recordOfNoFields());
+    assertNotARecord("{\"v\":\"\\\n\"}", recordOfNoFields());
+    assertNotARecord("{\"v\":\"\\uZZZZ\"}", recordOfNoFields());
+    assertNotARecord("{\"v\":\"\\u12\"}", recordOfNoFields());
+    assertNotARecord("{\"v\":\"a\\\"}", recordOfNoFields());
+  }
+
+  private static String arrays(int depth) {
+    StringBuilder text = new StringBuilder();
+    for (int i = 0; i < depth; i++) {
+      text.append('[');
+    }
+    for (int i = 0; i < depth; i++) {
+      text.append(']');
+    }
+    return text.toString();
+  }
+
+  // {"a":{"a": ... {}}}, `depth` objects in all.
+  private static String objects(int depth) {
+    StringBuilder text = new StringBuilder();
+    for (int i = 1; i < depth; i++) {
+      text.append("{\"a\":");
+    }
+    text.append("{}");
+    for (int i = 1; i < depth; i++) {
+      text.append('}');
+    }
+    return text.toString();
+  }
+
+  // ruby writes a row nested 100 deep at most, the row itself being the first.
+  @Test
+  public void testConvertStringToRecord_refusesAValueNestedTooDeep() {
+    ObjectNode node = BigqueryUtil.getObjectMapper().createObjectNode();
+    convert(node, arrays(99), RECORD, recordOfNoFields());
+    assertEquals("{\"key\":" + arrays(99) + "}", node.toString());
+    convert(node, objects(99), RECORD, recordOfNoFields());
+    assertEquals("{\"key\":" + objects(99) + "}", node.toString());
+
+    for (int depth : new int[] {100, 101, 5000}) {
+      assertNotARecord(arrays(depth), recordOfNoFields());
+      assertNotARecord(objects(depth), recordOfNoFields());
+    }
+
+    // A NUMERIC field makes 0 of an object, so what is written is not deep: it is refused only
+    // where ruby's parser stops reading, one level further.
+    BigqueryColumnOption ofANumeric =
+        recordOf(embulk.newConfig().set("name", "a").set("type", "NUMERIC"));
+    convert(node, objects(100), RECORD, ofANumeric);
+    assertEquals("{\"key\":{\"a\":0}}", node.toString());
+    assertNotARecord(objects(101), ofANumeric);
+  }
 }

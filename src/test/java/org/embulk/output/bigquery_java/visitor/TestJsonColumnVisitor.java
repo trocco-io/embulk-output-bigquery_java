@@ -12,6 +12,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.function.BiConsumer;
@@ -263,5 +264,155 @@ public class TestJsonColumnVisitor {
     public Value getJson(Column column) {
       return (Value) value;
     }
+  }
+
+  // ruby fails to write a NaN or an infinity (JSON::GeneratorError) that no field makes a string
+  // of; Value#toJson() alone would write a null.
+  @Test
+  public void testJsonColumnRefusesANumberThatIsNoJson() {
+    List<Function<ConfigSource, ConfigSource>> options =
+        Arrays.asList(
+            null,
+            x -> x.set("type", "JSON"),
+            x -> x.set("type", "RECORD"),
+            x -> x.set("type", "RECORD").set("fields", Arrays.asList(field("v", "STRING"))));
+    for (double number :
+        new double[] {Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY}) {
+      Value[] nested = {new ImmutableStringValueImpl("x"), new ImmutableDoubleValueImpl(number)};
+      Value[][] records = {
+        {new ImmutableStringValueImpl("v"), new ImmutableDoubleValueImpl(number)},
+        {
+          new ImmutableStringValueImpl("w"),
+          new ImmutableArrayValueImpl(new Value[] {new ImmutableMapValueImpl(nested)})
+        }
+      };
+      for (Value[] keyAndValue : records) {
+        for (Function<ConfigSource, ConfigSource> option : options) {
+          BigqueryTypeCastException e =
+              assertThrows(
+                  BigqueryTypeCastException.class,
+                  () ->
+                      visitColumn(
+                          new ImmutableMapValueImpl(keyAndValue),
+                          JsonColumnVisitor::jsonColumn,
+                          option));
+          assertEquals(number + " is not allowed in JSON", e.getMessage());
+        }
+      }
+    }
+  }
+
+  // A REPEATED field of a json column's RECORD is mapped as ruby maps it.
+  @Test
+  public void testJsonColumnRecordMapsARepeatedField() throws IOException {
+    Function<ConfigSource, ConfigSource> recordOfRepeatedIntegers =
+        x ->
+            x.set("type", "RECORD")
+                .set("fields", Arrays.asList(field("v", "INTEGER").set("mode", "REPEATED")));
+    Value key = new ImmutableStringValueImpl("v");
+    Value[] ofAnArray = {
+      key, new ImmutableArrayValueImpl(new Value[] {new ImmutableStringValueImpl("1")})
+    };
+    assertEquals(
+        Collections.singletonMap("v", Arrays.asList(1)),
+        visitColumn(
+            new ImmutableMapValueImpl(ofAnArray),
+            JsonColumnVisitor::jsonColumn,
+            recordOfRepeatedIntegers));
+
+    Value[] ofAnEmptyObject = {key, new ImmutableMapValueImpl(new Value[0])};
+    assertEquals(
+        Collections.singletonMap("v", Collections.emptyList()),
+        visitColumn(
+            new ImmutableMapValueImpl(ofAnEmptyObject),
+            JsonColumnVisitor::jsonColumn,
+            recordOfRepeatedIntegers));
+
+    Value[] ofAScalar = {key, new ImmutableLongValueImpl(1)};
+    assertThrows(
+        BigqueryTypeCastException.class,
+        () ->
+            visitColumn(
+                new ImmutableMapValueImpl(ofAScalar),
+                JsonColumnVisitor::jsonColumn,
+                recordOfRepeatedIntegers));
+  }
+
+  // A NUMERIC field makes a string of a NaN or an infinity, as ruby does, for BigQuery to refuse.
+  @Test
+  public void testJsonColumnRecordWritesWhatANumericFieldMakesOfANumberThatIsNoJson()
+      throws IOException {
+    Function<ConfigSource, ConfigSource> recordOfANumeric =
+        x -> x.set("type", "RECORD").set("fields", Arrays.asList(field("n", "NUMERIC")));
+    double[] numbers = {Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY};
+    String[] written = {"NaN", "Infinity", "-Infinity"};
+    for (int i = 0; i < numbers.length; i++) {
+      Value[] keyAndValue = {
+        new ImmutableStringValueImpl("n"),
+        new ImmutableDoubleValueImpl(numbers[i]),
+        new ImmutableStringValueImpl("other"),
+        new ImmutableArrayValueImpl(new Value[] {new ImmutableLongValueImpl(1)})
+      };
+      Map<String, Object> expected = new HashMap<>();
+      expected.put("n", written[i]);
+      expected.put("other", Arrays.asList(1));
+      assertEquals(
+          expected,
+          visitColumn(
+              new ImmutableMapValueImpl(keyAndValue),
+              JsonColumnVisitor::jsonColumn,
+              recordOfANumeric));
+    }
+  }
+
+  // A RECORD with no fields is the value itself, as ruby's json_converter returns it.
+  @Test
+  public void testJsonColumnRecordWithNoFieldsIsNotEncodedTwice() throws IOException {
+    Value[] keyAndValue = {new ImmutableStringValueImpl("a"), new ImmutableLongValueImpl(1)};
+    assertEquals(
+        Collections.singletonMap("a", 1),
+        visitColumn(
+            new ImmutableMapValueImpl(keyAndValue),
+            JsonColumnVisitor::jsonColumn,
+            x -> x.set("type", "RECORD")));
+  }
+
+  // {"a":{"a": ... {}}}, `depth` objects in all.
+  private static Value objects(int depth) {
+    Value value = new ImmutableMapValueImpl(new Value[0]);
+    for (int i = 1; i < depth; i++) {
+      value = new ImmutableMapValueImpl(new Value[] {new ImmutableStringValueImpl("a"), value});
+    }
+    return value;
+  }
+
+  // ruby writes a row nested 100 deep at most, the row itself being the first; a json column
+  // written as a STRING is its own JSON, with no row around it.
+  @Test
+  public void testJsonColumnRefusesAValueNestedTooDeep() throws IOException {
+    List<Function<ConfigSource, ConfigSource>> asAValue =
+        Arrays.asList(
+            x -> x.set("type", "JSON"),
+            x -> x.set("type", "RECORD"),
+            x -> x.set("type", "RECORD").set("fields", Arrays.asList(field("v", "STRING"))));
+    for (Function<ConfigSource, ConfigSource> option : asAValue) {
+      visitColumn(objects(99), JsonColumnVisitor::jsonColumn, option);
+      assertThrows(
+          BigqueryTypeCastException.class,
+          () -> visitColumn(objects(100), JsonColumnVisitor::jsonColumn, option));
+    }
+
+    visitColumn(objects(100), JsonColumnVisitor::jsonColumn);
+    assertThrows(
+        BigqueryTypeCastException.class,
+        () -> visitColumn(objects(101), JsonColumnVisitor::jsonColumn));
+
+    // A NUMERIC field makes 0 of an object, so what is written is not deep.
+    assertEquals(
+        Collections.singletonMap("a", 0),
+        visitColumn(
+            objects(150),
+            JsonColumnVisitor::jsonColumn,
+            x -> x.set("type", "RECORD").set("fields", Arrays.asList(field("a", "NUMERIC")))));
   }
 }
