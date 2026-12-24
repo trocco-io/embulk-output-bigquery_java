@@ -48,6 +48,35 @@ public class TestBigqueryTaskBuilder {
   }
 
   @Test
+  public void build_defaultsTimePartitioningToDayForADecoratedTable() {
+    config = loadYamlResource(embulk, "base.yml").set("table", "table$20160929");
+    PluginTask task = BigqueryTaskBuilder.build(CONFIG_MAPPER.map(config, PluginTask.class));
+
+    assertEquals("DAY", task.getTimePartitioning().get().getType());
+    assertFalse(task.getTimePartitioning().get().getField().isPresent());
+    assertFalse(task.getTimePartitioning().get().getExpirationMs().isPresent());
+  }
+
+  @Test
+  public void build_keepsAConfiguredTimePartitioningForADecoratedTable() {
+    config =
+        loadYamlResource(embulk, "base.yml")
+            .set("table", "table$20160929")
+            .set("time_partitioning", CONFIG_MAPPER_FACTORY.newConfigSource().set("type", "HOUR"));
+    PluginTask task = BigqueryTaskBuilder.build(CONFIG_MAPPER.map(config, PluginTask.class));
+
+    assertEquals("HOUR", task.getTimePartitioning().get().getType());
+  }
+
+  @Test
+  public void build_leavesTimePartitioningUnsetForAPlainTable() {
+    config = loadYamlResource(embulk, "base.yml").set("table", "table");
+    PluginTask task = BigqueryTaskBuilder.build(CONFIG_MAPPER.map(config, PluginTask.class));
+
+    assertFalse(task.getTimePartitioning().isPresent());
+  }
+
+  @Test
   public void build_expandsTableAndOldTableWithSameTimestamp() {
     config =
         loadYamlResource(embulk, "base.yml")

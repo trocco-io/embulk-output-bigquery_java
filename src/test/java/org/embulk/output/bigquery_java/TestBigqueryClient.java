@@ -426,6 +426,48 @@ public class TestBigqueryClient {
   }
 
   @Test
+  public void testClearPolicyTagsStripsPartitionDecoratorFromPatchTableId()
+      throws NoSuchFieldException, IllegalAccessException {
+    BigQuery mockBigQuery = Mockito.mock(BigQuery.class);
+    Logger mockLogger = Mockito.mock(Logger.class);
+    BigqueryClient client = mockClientForClearPolicyTags(mockBigQuery, mockLogger);
+
+    client.clearPolicyTags("table$20160929");
+
+    ArgumentCaptor<TableInfo> captor = ArgumentCaptor.forClass(TableInfo.class);
+    Mockito.verify(mockBigQuery).update(captor.capture());
+    assertEquals("table", captor.getValue().getTableId().getTable());
+  }
+
+  @Test
+  public void testUpdateTableIfNeedStripsPartitionDecoratorFromPatchTableId()
+      throws NoSuchFieldException, IllegalAccessException {
+    BigQuery mockBigQuery = Mockito.mock(BigQuery.class);
+    ConfigSource config = loadYamlResource(embulk, "takeover.yml");
+    PluginTask task = CONFIG_MAPPER.map(config, PluginTask.class);
+    BigqueryClient client = Mockito.mock(BigqueryClient.class);
+    Mockito.doCallRealMethod().when(client).updateTableIfNeed(Mockito.anyString());
+
+    Field field = Field.newBuilder("c0", StandardSQLTypeName.STRING).build();
+    Table mockTable = Mockito.mock(Table.class);
+    TableDefinition mockTableDef = Mockito.mock(TableDefinition.class);
+    Mockito.when(client.getTable(Mockito.anyString())).thenReturn(mockTable);
+    Mockito.when(mockTable.getDefinition()).thenReturn(mockTableDef);
+    Mockito.when(mockTableDef.getSchema()).thenReturn(Schema.of(field));
+
+    setField(client, "task", task);
+    setField(client, "bigquery", mockBigQuery);
+    setField(client, "destinationProject", "project");
+    setField(client, "destinationDataset", "dataset");
+
+    client.updateTableIfNeed("table$20160929");
+
+    ArgumentCaptor<TableInfo> captor = ArgumentCaptor.forClass(TableInfo.class);
+    Mockito.verify(mockBigQuery).update(captor.capture());
+    assertEquals("table", captor.getValue().getTableId().getTable());
+  }
+
+  @Test
   public void testNestedRecordRetainDescriptionTrue() {
     Field c000Cur = Field.newBuilder("c000", StandardSQLTypeName.STRING).build();
     Field c00Cur = Field.newBuilder("c00", StandardSQLTypeName.STRUCT, c000Cur).build();

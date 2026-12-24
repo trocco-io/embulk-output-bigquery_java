@@ -54,6 +54,35 @@ public class TestBigqueryConfigValidator extends BigqueryConfigTestBase {
     BigqueryConfigValidator.validate(task, STRING_COLUMNS);
   }
 
+  @Test
+  public void validate_rejectsAnUnknownTimePartitioningType() {
+    // Checked with the rest of the config, before any table is touched: delete_in_advance would
+    // otherwise delete the destination table and only then fail to create it again.
+    ConfigException e =
+        assertThrows(
+            ConfigException.class,
+            () ->
+                BigqueryConfigValidator.validate(
+                    taskWith(
+                        c -> {
+                          c.getNestedOrSetEmpty("time_partitioning").set("type", "WEEK");
+                          return c;
+                        }),
+                    STRING_COLUMNS));
+    assertTrue(e.getMessage().contains("time_partitioning.type"));
+  }
+
+  @Test
+  public void validate_acceptsAKnownTimePartitioningType() {
+    BigqueryConfigValidator.validate(
+        taskWith(
+            c -> {
+              c.getNestedOrSetEmpty("time_partitioning").set("type", "day");
+              return c;
+            }),
+        STRING_COLUMNS);
+  }
+
   @Test(expected = ConfigException.class)
   public void validate_isCaseSensitiveWithoutNormalize() {
     // The lower-casing happens once in normalize(); validate() only reads the task and expects

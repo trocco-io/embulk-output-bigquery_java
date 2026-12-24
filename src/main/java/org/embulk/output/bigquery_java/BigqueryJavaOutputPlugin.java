@@ -50,6 +50,10 @@ public class BigqueryJavaOutputPlugin implements OutputPlugin {
     BigqueryConfigValidator.validate(task, schema);
     BigqueryTaskBuilder.build(task);
     BigqueryClient client = new BigqueryClient(task, schema);
+    // Before autoCreate(), as ruby reads it when it makes its client: autoCreate() creates the
+    // destination table when there is none, and what is wanted here is the table as it was
+    // before this run. Nothing has been created yet, so a failure here leaves nothing behind.
+    client.storeCachedSrcFieldsIfNeed();
     autoCreate(task, client);
 
     // The exception that is ending the run, if any: the cleanup below attaches its own failures
@@ -57,8 +61,6 @@ public class BigqueryJavaOutputPlugin implements OutputPlugin {
     // the user is told about a run that failed on, say, a row count that doesn't match.
     Throwable failure = null;
     try {
-      client.storeCachedSrcFieldsIfNeed();
-
       control.run(task.dump());
       this.writers.values().forEach(BigqueryFileWriter::close);
       logger.info("embulk-output-bigquery: finish to create intermediate files");
@@ -314,11 +316,13 @@ public class BigqueryJavaOutputPlugin implements OutputPlugin {
         break;
       case "replace":
         client.createTableIfNotExist(task.getTempTable().get());
-        // TODO: create table to support partition
+        // needs for when task['table'] is a partition
+        client.createTableIfNotExist(task.getTable());
         break;
       case "append":
         client.createTableIfNotExist(task.getTempTable().get());
-        // TODO: create table to support partition
+        // needs for when task['table'] is a partition
+        client.createTableIfNotExist(task.getTable());
         break;
       case "merge":
         client.createTableIfNotExist(task.getTempTable().get());
@@ -368,7 +372,7 @@ public class BigqueryJavaOutputPlugin implements OutputPlugin {
             .sum();
     BigInteger outputRows;
     if (task.getTempTable().isPresent()) {
-      Table tempTable = client.getTable(task.getTempTable().get());
+      Table tempTable = client.getTableOrPartition(task.getTempTable().get());
       if (tempTable == null) {
         // As ruby's get_table_or_partition, which raises NotFoundError on a 404.
         throw new BigqueryException(

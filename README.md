@@ -113,7 +113,7 @@ Following options are same as [bq command-line tools](https://cloud.google.com/b
 |  ignore_unknown_values (x)            | boolean  | optional  | false   | |
 |  allow_quoted_newlines  (x)          | boolean  | optional  | false   | Set true, if data contains newline characters. It may cause slow procsssing |
 |  time_partitioning                | hash     | optional  | `{"type":"DAY"}` if `table` parameter has a partition decorator, otherwise nil | See [Time Partitioning](#time-partitioning) |
-|  time_partitioning.type           | string   | required  | nil     | The only type supported is DAY, which will generate one partition per day based on data loading time. |
+|  time_partitioning.type           | string   | required  | nil     | `HOUR`, `DAY`, `MONTH` or `YEAR`. Any other value is a configuration error. |
 |  time_partitioning.expiration_ms   | int      | optional  | nil     | Number of milliseconds for which to keep the storage for a partition. |
 |  time_partitioning.field        | string   | optional  | nil     | `DATE` or `TIMESTAMP` column used for partitioning |
 |  clustering     (x)                   | hash     | optional  | nil     | Currently, clustering is supported for partitioned tables, so must be used with `time_partitioning` option. See [clustered tables](https://cloud.google.com/bigquery/docs/clustered-tables) |
@@ -150,7 +150,8 @@ NOTE: BigQuery does not support replacing (actually, copying into) a non-partiti
 
 This is not transactional either: the data is loaded straight into the destination table in parallel, so if a load fails, the table is left recreated with the rows of the loads that did succeed.
 
-NOTE: A `table` with a partition decorator (such as `table_name$20160929`) is not supported in this mode yet. The destination table is recreated with the decorator still in its id after the partition is deleted, which BigQuery rejects, so the run fails with the partition already deleted. Partition decorator support is tracked separately.
+With a partition decorator on `table` (such as `table_name$20160929`), only that partition is deleted.
+The table is created if it does not exist.
 
 ##### merge
 

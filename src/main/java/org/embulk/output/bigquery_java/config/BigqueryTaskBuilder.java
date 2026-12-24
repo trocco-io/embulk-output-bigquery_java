@@ -6,9 +6,14 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.util.Optional;
 import java.util.UUID;
+import org.embulk.output.bigquery_java.BigqueryUtil;
+import org.embulk.util.config.ConfigMapperFactory;
 import org.embulk.util.timestamp.TimestampFormatter;
 
 public class BigqueryTaskBuilder {
+  private static final ConfigMapperFactory CONFIG_MAPPER_FACTORY =
+      ConfigMapperFactory.builder().addDefaultModules().build();
+
   private static final String uniqueName = UUID.randomUUID().toString().replace("-", "_");
 
   public static PluginTask build(PluginTask task) {
@@ -25,6 +30,7 @@ public class BigqueryTaskBuilder {
     }
     setPathPrefix(task);
     setFileExt(task);
+    setTimePartitioning(task);
     setTempTable(task);
     setAbortOnError(task);
     return task;
@@ -60,6 +66,22 @@ public class BigqueryTaskBuilder {
     if (task.getCompression().equals("GZIP")) {
       String fileExt = task.getFileExt().get() + ".gz";
       task.setFileExt(Optional.of(fileExt));
+    }
+  }
+
+  // As ruby's configure: a partition decorator on `table` makes DAY partitioning the default of
+  // the whole task, so every table the run creates gets it, a `temp_table` named without the
+  // decorator included.
+  protected static void setTimePartitioning(PluginTask task) {
+    if (!task.getTimePartitioning().isPresent()
+        && BigqueryUtil.hasPartitionDecorator(task.getTable())) {
+      task.setTimePartitioning(
+          Optional.of(
+              CONFIG_MAPPER_FACTORY
+                  .createConfigMapper()
+                  .map(
+                      CONFIG_MAPPER_FACTORY.newConfigSource().set("type", "DAY"),
+                      BigqueryTimePartitioning.class)));
     }
   }
 

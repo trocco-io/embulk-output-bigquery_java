@@ -31,6 +31,7 @@ public class BigqueryConfigValidator {
   public static void validate(PluginTask task, Schema schema) {
     validateMode(task);
     validateModeAndAutoCreteTable(task);
+    validateTimePartitioning(task);
     validateClustering(task);
     validateRetrySettings(task);
     validateTimeouts(task);
