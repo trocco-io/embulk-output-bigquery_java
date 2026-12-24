@@ -8,6 +8,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import org.embulk.config.ConfigException;
+import org.embulk.output.bigquery_java.BigqueryUtil;
 import org.embulk.output.bigquery_java.converter.time.RubyCompatibleTimeParser;
 import org.embulk.output.bigquery_java.converter.time.TimeOptionException;
 import org.embulk.output.bigquery_java.converter.time.Timezones;
@@ -31,6 +32,7 @@ public class BigqueryConfigValidator {
   public static void validate(PluginTask task, Schema schema) {
     validateMode(task);
     validateModeAndAutoCreteTable(task);
+    validateModeAndPartitionDecorator(task);
     validateTimePartitioning(task);
     validateClustering(task);
     validateRetrySettings(task);
@@ -248,6 +250,18 @@ public class BigqueryConfigValidator {
     if (Mode.requiresAutoCreateTable(task.getMode()) && !task.getAutoCreateTable()) {
       throw new ConfigException(
           String.format("`mode: %s` requires `auto_create_table: true`", task.getMode()));
+    }
+  }
+
+  // A MERGE statement can't name a partition: with a decorator on `table` the run would create
+  // the tables, load, and only then fail in the query (as ruby does). Refused here instead,
+  // before anything is made.
+  public static void validateModeAndPartitionDecorator(PluginTask task) throws ConfigException {
+    if ("merge".equals(task.getMode()) && BigqueryUtil.hasPartitionDecorator(task.getTable())) {
+      throw new ConfigException(
+          String.format(
+              "`mode: merge` does not support a partition decorator on `table`: %s",
+              task.getTable()));
     }
   }
 
