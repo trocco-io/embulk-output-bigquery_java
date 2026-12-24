@@ -34,6 +34,7 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
@@ -41,10 +42,13 @@ import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.RecordedRequest;
 import org.embulk.config.ConfigSource;
@@ -123,6 +127,31 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
   @Test
   public void testRunAppendDirectMode() throws Exception {
     assertAppendDirectRun(c -> c);
+  }
+
+  // The pool that runs the loads is shut down with the run: its worker threads would otherwise
+  // stay for the life of the JVM, each keeping the run's Exec session and its page buffer pool.
+  @Test
+  public void testRunLeavesNoLoadThreadBehind() throws Exception {
+    Set<Thread> before = Thread.getAllStackTraces().keySet();
+    assertAppendDirectRun(c -> c);
+
+    // The threads end shortly after the shutdown, not within it.
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+    List<String> left;
+    do {
+      left =
+          Thread.getAllStackTraces().keySet().stream()
+              .filter(t -> !before.contains(t) && t.isAlive())
+              .map(Thread::getName)
+              .filter(name -> name.matches("pool-\\d+-thread-\\d+"))
+              .collect(Collectors.toList());
+      if (left.isEmpty()) {
+        return;
+      }
+      Thread.sleep(50);
+    } while (System.nanoTime() < deadline);
+    fail("load threads left behind: " + left);
   }
 
   @Test

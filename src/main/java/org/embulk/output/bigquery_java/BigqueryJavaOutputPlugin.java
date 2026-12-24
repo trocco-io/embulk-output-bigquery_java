@@ -47,7 +47,7 @@ public class BigqueryJavaOutputPlugin implements OutputPlugin {
     final ConfigMapper configMapper = CONFIG_MAPPER_FACTORY.createConfigMapper();
     final PluginTask task = configMapper.map(config, PluginTask.class);
     BigqueryConfigValidator.normalize(task);
-    BigqueryConfigValidator.validate(task);
+    BigqueryConfigValidator.validate(task, schema);
     BigqueryTaskBuilder.build(task);
     BigqueryClient client = new BigqueryClient(task, schema);
     // Before autoCreate(), as ruby reads it when it makes its client: autoCreate() creates the
@@ -81,24 +81,31 @@ public class BigqueryJavaOutputPlugin implements OutputPlugin {
       List<Future<JobStatistics>> jobStatisticFutures = new ArrayList<>();
       List<JobStatistics.LoadStatistics> statistics = new ArrayList<>();
 
-      for (Path path : paths) {
-        Future<JobStatistics> jobStatisticsFuture =
-            executor.submit(new BigqueryJobRunner(task, schema, path));
-        jobStatisticFutures.add(jobStatisticsFuture);
-      }
+      try {
+        for (Path path : paths) {
+          Future<JobStatistics> jobStatisticsFuture =
+              executor.submit(new BigqueryJobRunner(task, schema, path));
+          jobStatisticFutures.add(jobStatisticsFuture);
+        }
 
-      for (Future<JobStatistics> jobStatisticFuture : jobStatisticFutures) {
-        JobStatistics.LoadStatistics loadStatistics;
-        try {
-          loadStatistics = (JobStatistics.LoadStatistics) jobStatisticFuture.get();
-        } catch (Exception e) {
-          throw new RuntimeException(e);
+        for (Future<JobStatistics> jobStatisticFuture : jobStatisticFutures) {
+          JobStatistics.LoadStatistics loadStatistics;
+          try {
+            loadStatistics = (JobStatistics.LoadStatistics) jobStatisticFuture.get();
+          } catch (Exception e) {
+            throw new RuntimeException(e);
+          }
+          // Null is a load skipped for a missing file (see BigqueryClient#load()): no rows to
+          // report, as ruby counts its nil response as 0.
+          if (loadStatistics != null) {
+            statistics.add(loadStatistics);
+          }
         }
-        // Null is a load skipped for a missing file (see BigqueryClient#load()): no rows to
-        // report, as ruby counts its nil response as 0.
-        if (loadStatistics != null) {
-          statistics.add(loadStatistics);
-        }
+      } finally {
+        // Every load has ended by here unless one of them failed. Left alone, the worker threads
+        // would stay for the life of the JVM, and each one keeps the Exec session it was started
+        // in (a thread inherits it), page buffer pool included.
+        executor.shutdownNow();
       }
       BigqueryTransactionReport report =
           getTransactionReport(task, client, statistics, this.writers.values());

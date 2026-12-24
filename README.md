@@ -270,13 +270,63 @@ Column options are used to aid guessing BigQuery schema, or to define conversion
   - **mode**: BigQuery mode such as `NULLABLE`, `REQUIRED`, and `REPEATED` (string, default: `NULLABLE`)
   - **fields (x) **: Describes the nested schema fields if the type property is set to RECORD. Please note that this is **required** for `RECORD` column.
   - **timestamp_format**: timestamp format to convert into/from `timestamp` (string, default is `default_timestamp_format`)
+    - A pattern that is used but can't build (a `java:` pattern with an unknown letter) fails the run at the start.
+    - So does a `java:` pattern with a zone name letter (`VV`, `z`), which embulk can neither read nor write with here.
   - **timezone**: timezone to convert into/from `timestamp`, `date` (string, default is `default_timezone`).
+    - What the ruby plugin takes, with one addition.
+    - An offset: `+09:00`, `+0900`, `+09`.
+    - A region name with a `/`: `Asia/Tokyo`.
+    - One of ruby's `Time::ZoneOffset` abbreviations: `UTC`, `PDT` (as `-07:00`).
+    - The addition: a name the ruby plugin refuses (`JST`) is read as embulk's own zone table reads it, as before.
+    - A name neither knows fails the run before anything is read.
+    - The offset of a named zone is the zone's at the run's start, for every value of the run.
+    - That is so for a `string` read as `TIMESTAMP` and a `timestamp` written as `DATE`, `DATETIME` or `STRING`.
+    - A `string` column converted to `TIMESTAMP`, `DATETIME` or `DATE` is read as the ruby plugin reads it:
+      - `Time.strptime(value, timestamp_format)` for a `TIMESTAMP` or a `DATETIME`, `Time.parse(value)` for a `DATE`.
+      - Both are ports of the ruby plugin's own runtime (JRuby 9.1's `time.rb` and `date/format.rb`), tested against it.
+      - The date and time are taken as written; an offset in the input (`%z`, `%Z`) is replaced by `timezone`.
+      - So `2020/05/01 23:00:00 +0000` with `timezone: Asia/Tokyo` becomes `2020-05-01 23:00:00.000000 +09:00`.
+      - What the input leaves unread (a year, a date, a zone ruby doesn't know) is the current local time's.
+      - A `DATE` is read as `Time.parse` reads it, `timestamp_format` not looked at, with ruby's shapes and quirks.
+      - `01/05/2020` is the 1st of May, `2020-02-30` the 1st of March, `12/25/2020` an error, `2020-05/01` the year -5.
+      - A `ruby:` pattern is read the same way.
+      - A `java:` pattern is read as embulk reads it: a missing date or time is 1970-01-01 00:00, not the current time.
+      - Where this port is not ruby, on purpose:
+        - `%Z` in an output `timestamp_format` is the offset (`+09:00`); ruby writes nothing there for a named zone.
+        - `%Q` keeps its milliseconds as they are (`.123000`), where JRuby's float arithmetic makes `.123999` of them.
+        - A number too large for 64 bits is a value error at once; ruby fails on it later, in `Time`.
+        - A fraction of seven or more digits keeps its first six (`.9999999` is `.999999`), not JRuby's `01.000999`.
+        - A year beyond about 290 million is read as it is; ruby fails on it.
+        - A time before 1970 with digits below the millisecond is kept as written; JRuby adds a millisecond to it.
+        - `%Y` (or `%N`, `%L`) right before a composite such as `%T` reads differently: `202010:30:15` is an error.
+        - A letter or a digit right after `%p` is read (`PM03:04:05`); ruby refuses it.
+          These two are embulk's own port of `Date._strptime`, which the patterns are read with.
+        - An offset beyond `±18:00` or with minutes of 60 or more (`+19:00`, `+09:75`) is refused, where ruby takes it.
+          As a `timezone` it fails the transaction; in a value (`%z`, a `DATE`) it is a value error.
   - **description**: Description for BigQuery field
   - **scale**: optional, [scale](https://cloud.google.com/bigquery/docs/reference/standard-sql/data-types?hl=ja#decimal_types) for numeric column (long, default is 9).
 - **default_timestamp_format**: default timestamp format for column_options (string, default is "%Y-%m-%d %H:%M:%S.%6N")
 - **default_timezone**: default timezone for column_options (string, default is "UTC")
 
 Note for users upgrading from earlier versions of this plugin: `timestamp` columns written as `STRING` without an explicit `timestamp_format` used to include a timezone offset (`%Y-%m-%d %H:%M:%S.%6N %:z`). To keep that output, set `default_timestamp_format: "%Y-%m-%d %H:%M:%S.%6N %:z"`. `timestamp` columns written as `INTEGER`/`FLOAT` used to be epoch milliseconds and are now epoch seconds; there is no option to restore milliseconds, so downstream queries such as `TIMESTAMP_MILLIS(col)` must be changed to `TIMESTAMP_SECONDS(col)`.
+
+From this version a `string` column converted to `TIMESTAMP`, `DATETIME` or `DATE` is read as the ruby plugin reads it.
+Loaded data changes in these ways for a configuration that ran before.
+A value with its own offset keeps its date and time as written and only has the offset replaced by `timezone`.
+A `DATE` is read as `Time.parse` reads it, `timestamp_format` not looked at: `12/25/2020` with `%m/%d/%Y` is an error.
+`05/01/2020` with that pattern loads as 2020-01-05 without an error: only a day above 12 fails.
+`PDT`, `EDT`, `CDT` and `MDT` as a `timezone` are the daylight offsets, as in ruby's table (`PDT` is `-07:00`).
+A `timestamp` column written as `DATE`, `DATETIME` or `STRING` takes the zone's offset at the run's start.
+In a zone with daylight saving time, a value across a change is an hour off, so a `DATE` near midnight can move a day.
+A `string` column converted to `TIMESTAMP` takes that offset too, where it took the zone's offset at the value's time.
+A value read with `%s` or `%Q` is that moment's date and time in the server's local zone, with `timezone`'s offset.
+So its instant moves by the difference of the two zones (none when the server's zone is the `timezone`).
+A nested `RECORD` field's time value the pattern can't read fails the run; the value used to be passed through.
+A nested value that is not a JSON string (a number, an object) is an error too; a number used to be read as its digits.
+`%Z` in an output `timestamp_format` is written as the offset (`+09:00`), not the zone's name (`JST`).
+A `java:` output pattern with a zone name letter (`VV`, `z`) is refused: there is no name to write from a fixed offset.
+A `timestamp_format` that reads no field of a time (`%Z` alone) is refused up front; ruby fails on the first value.
+A day of the year or a week (`%j`, `%U`, `%W`) is read and dropped with no error: `2020-123` with `%Y-%j` is 2020-01-01.
 
 Example)
 

@@ -134,6 +134,15 @@ public interface PluginTask extends Task {
 
   void setTempTable(Optional<String> tempTable);
 
+  // When the run started, in epoch milliseconds. Not a configuration key (no @Config: a
+  // config.yml cannot set it), but a task field set once in the transaction (BigqueryTaskBuilder)
+  // and carried to every task, as ruby makes its converters there and reads a named timezone's
+  // offset at that moment (TimeWithZone.zone_offset), once for the run, so that no task takes a
+  // moment of its own.
+  long getStartedAt();
+
+  void setStartedAt(long startedAt);
+
   @Config("delete_from_local_when_job_end")
   @ConfigDefault("true")
   boolean getDeleteFromLocalWhenJobEnd();

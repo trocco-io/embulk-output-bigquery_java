@@ -2,11 +2,15 @@ package org.embulk.output.bigquery_java.visitor;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertThrows;
+import static org.junit.Assert.assertTrue;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -15,6 +19,8 @@ import java.util.function.Function;
 import org.embulk.config.ConfigSource;
 import org.embulk.output.bigquery_java.config.BigqueryColumnOption;
 import org.embulk.output.bigquery_java.config.PluginTask;
+import org.embulk.output.bigquery_java.converter.time.RubyCompatibleTimeParserFactory;
+import org.embulk.output.bigquery_java.exception.BigqueryTypeCastException;
 import org.embulk.spi.Column;
 import org.embulk.spi.PageReader;
 import org.embulk.spi.Schema;
@@ -37,7 +43,7 @@ public class TestJsonColumnVisitor {
   protected static final ConfigMapper CONFIG_MAPPER = CONFIG_MAPPER_FACTORY.createConfigMapper();
 
   @Test
-  public void testBooleanColumn() throws JsonProcessingException {
+  public void testBooleanColumn() throws IOException {
     assertEquals(true, visitColumn(true, JsonColumnVisitor::booleanColumn));
     assertEquals(false, visitColumn(false, JsonColumnVisitor::booleanColumn));
     assertNull(visitColumn(null, JsonColumnVisitor::booleanColumn));
@@ -47,7 +53,7 @@ public class TestJsonColumnVisitor {
   }
 
   @Test
-  public void testLongColumn() throws JsonProcessingException {
+  public void testLongColumn() throws IOException {
     assertEquals(100, visitColumn(100L, JsonColumnVisitor::longColumn));
     assertNull(visitColumn(null, JsonColumnVisitor::longColumn));
 
@@ -56,7 +62,7 @@ public class TestJsonColumnVisitor {
   }
 
   @Test
-  public void testDoubleColumn() throws JsonProcessingException {
+  public void testDoubleColumn() throws IOException {
     assertEquals(100.5, visitColumn(100.5, JsonColumnVisitor::doubleColumn));
     assertNull(visitColumn(null, JsonColumnVisitor::doubleColumn));
 
@@ -65,7 +71,7 @@ public class TestJsonColumnVisitor {
   }
 
   @Test
-  public void testStringColumn() throws JsonProcessingException {
+  public void testStringColumn() throws IOException {
     assertEquals("test", visitColumn("test", JsonColumnVisitor::stringColumn));
     assertEquals("あ", visitColumn("あ", JsonColumnVisitor::stringColumn));
     assertEquals("😄", visitColumn("😄", JsonColumnVisitor::stringColumn));
@@ -77,7 +83,7 @@ public class TestJsonColumnVisitor {
 
   @SuppressWarnings("deprecation")
   @Test
-  public void testTimestampColumn() throws JsonProcessingException {
+  public void testTimestampColumn() throws IOException {
     assertEquals(
         "1970-01-01 00:00:00.000000 +00:00",
         visitColumn(
@@ -93,7 +99,7 @@ public class TestJsonColumnVisitor {
   }
 
   @Test
-  public void testJsonColumn() throws JsonProcessingException {
+  public void testJsonColumn() throws IOException {
     ImmutableMapValueImpl jsonObject =
         new ImmutableMapValueImpl(
             new Value[] {
@@ -120,7 +126,7 @@ public class TestJsonColumnVisitor {
   }
 
   @Test
-  public void testJsonColumnWithJsonTypeDoesNotDoubleEncode() throws JsonProcessingException {
+  public void testJsonColumnWithJsonTypeDoesNotDoubleEncode() throws IOException {
     ImmutableMapValueImpl jsonObject =
         new ImmutableMapValueImpl(
             new Value[] {
@@ -135,8 +141,29 @@ public class TestJsonColumnVisitor {
     assertNull(visitColumn(null, JsonColumnVisitor::jsonColumn, x -> x.set("type", "JSON")));
   }
 
+  // A nested field's value that can't be read fails the record as the type-cast error it is, as
+  // ruby's json_converter lets a field converter's TypeCastError through.
+  @Test
+  public void testJsonColumnRecordTellsANestedValueThatCannotBeReadAsATypeCastError() {
+    Value[] keyAndValue = {
+      new ImmutableStringValueImpl("d"), new ImmutableStringValueImpl("not a date")
+    };
+    ImmutableMapValueImpl record = new ImmutableMapValueImpl(keyAndValue);
+    Function<ConfigSource, ConfigSource> recordOfADate =
+        x -> x.set("type", "RECORD").set("fields", Arrays.asList(field("d", "DATE")));
+    BigqueryTypeCastException e =
+        assertThrows(
+            BigqueryTypeCastException.class,
+            () -> visitColumn(record, JsonColumnVisitor::jsonColumn, recordOfADate));
+    assertTrue(e.getMessage(), e.getMessage().startsWith("not a date cannot be converted to DATE"));
+  }
+
+  private static ConfigSource field(String name, String type) {
+    return CONFIG_MAPPER_FACTORY.newConfigSource().set("name", name).set("type", type);
+  }
+
   private Object visitColumn(Object value, BiConsumer<JsonColumnVisitor, Column> visit)
-      throws JsonProcessingException {
+      throws IOException {
     return visitColumn(value, visit, null);
   }
 
@@ -145,7 +172,7 @@ public class TestJsonColumnVisitor {
       Object value,
       BiConsumer<JsonColumnVisitor, Column> visit,
       Function<ConfigSource, ConfigSource> columnOption)
-      throws JsonProcessingException {
+      throws IOException {
     ConfigSource configSource = CONFIG_MAPPER_FACTORY.newConfigSource();
     configSource.set("mode", "replace");
     configSource.set("json_keyfile", LocalFile.ofContent(""));
@@ -162,7 +189,11 @@ public class TestJsonColumnVisitor {
             CONFIG_MAPPER.map(columnOption.apply(c), BigqueryColumnOption.class);
         columnOptions.add(bigqueryColumnOption);
       }
-      JsonColumnVisitor jsonColumnVisitor = new JsonColumnVisitor(task, pageReader, columnOptions);
+      RubyCompatibleTimeParserFactory factory =
+          new RubyCompatibleTimeParserFactory(
+              Instant.now(), task.getDefaultTimezone(), task.getDefaultTimestampFormat());
+      JsonColumnVisitor jsonColumnVisitor =
+          new JsonColumnVisitor(pageReader, columnOptions, factory);
       visit.accept(jsonColumnVisitor, column);
 
       String json = new String(jsonColumnVisitor.getByteArray(), StandardCharsets.UTF_8);
