@@ -5,6 +5,7 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
+import java.time.Year;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
@@ -14,7 +15,10 @@ import java.time.format.SignStyle;
 import java.time.temporal.ChronoField;
 import java.time.temporal.TemporalAccessor;
 import java.time.temporal.TemporalQueries;
+import java.time.zone.ZoneOffsetTransition;
+import java.util.HashSet;
 import java.util.Locale;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
@@ -69,6 +73,8 @@ public final class RubyCompatibleTimeParser {
   // RubyTime.
   private final Supplier<Instant> now;
   private final ZoneId local;
+  // The dates the local zone skipped, see isWrittenAsRubyWritesIt().
+  private final Set<LocalDate> datesWithoutMidnight;
 
   private RubyCompatibleTimeParser(
       RubyDateTimeFormatter rubyFormatter,
@@ -85,6 +91,7 @@ public final class RubyCompatibleTimeParser {
     this.zoneOffset = zoneOffset;
     this.now = now;
     this.local = local;
+    this.datesWithoutMidnight = datesWithoutMidnight(local);
   }
 
   // The configuration, as ruby's converter checks it in its initialize: a timezone embulk knows
@@ -233,7 +240,7 @@ public final class RubyCompatibleTimeParser {
         return formatDatetime(strptime(src));
       case DATE:
         // As ruby, which reads a DATE with Time.parse whether or not timestamp_format is set.
-        return DATE_FORMAT.format(parseDate(src));
+        return isWrittenAsRubyWritesIt(src) ? src : DATE_FORMAT.format(parseDate(src));
       default:
         // Not an Exception, so a caller that keeps the value on one can't swallow a wrong call.
         throw new AssertionError("not a time type: " + type);
@@ -270,6 +277,68 @@ public final class RubyCompatibleTimeParser {
     } catch (RuntimeException e) {
       throw valueError(src, e);
     }
+  }
+
+  // Whether `src` is a date that parseDate() would only give back as it is written, so that the
+  // reading can be skipped, which most values of a DATE are: four digits, two and two with a
+  // hyphen between, nothing around them, of a day there is (0001-01-01 to 9999-12-31). Anything
+  // else is left to parseDate(), 2020-02-30 too, which ruby makes 2020-03-01.
+  //
+  // Not a day the local zone skipped (Pacific/Apia had no 2011-12-30): ruby reads the date at
+  // midnight in local time, which is the next day there.
+  private boolean isWrittenAsRubyWritesIt(String src) {
+    if (src.length() != 10 || src.charAt(4) != '-' || src.charAt(7) != '-') {
+      return false;
+    }
+    int year = digits(src, 0, 4);
+    int month = digits(src, 5, 7);
+    int day = digits(src, 8, 10);
+    if (year < 1 || month < 1 || month > 12 || day < 1 || day > lengthOfMonth(year, month)) {
+      return false;
+    }
+    return datesWithoutMidnight.isEmpty()
+        || !datesWithoutMidnight.contains(LocalDate.of(year, month, day));
+  }
+
+  // The number these characters write in the digits 0 to 9, or -1 when one of them is another.
+  private static int digits(String src, int from, int to) {
+    int number = 0;
+    for (int at = from; at < to; at++) {
+      char c = src.charAt(at);
+      if (c < '0' || c > '9') {
+        return -1;
+      }
+      number = number * 10 + (c - '0');
+    }
+    return number;
+  }
+
+  private static int lengthOfMonth(int year, int month) {
+    if (month == 2) {
+      return Year.isLeap(year) ? 29 : 28;
+    }
+    return month == 4 || month == 6 || month == 9 || month == 11 ? 30 : 31;
+  }
+
+  // The dates whose midnight the zone has skipped, a whole day gone from its calendar: where it
+  // moved across the date line, mostly. There are a few, in a few zones, and none to come by a
+  // rule: daylight saving time skips an hour.
+  private static Set<LocalDate> datesWithoutMidnight(ZoneId zone) {
+    Set<LocalDate> dates = new HashSet<>();
+    for (ZoneOffsetTransition transition : zone.getRules().getTransitions()) {
+      if (!transition.isGap()) {
+        continue;
+      }
+      LocalDate last = transition.getDateTimeAfter().toLocalDate();
+      for (LocalDate date = transition.getDateTimeBefore().toLocalDate();
+          !date.isAfter(last);
+          date = date.plusDays(1)) {
+        if (!date.atStartOfDay(zone).toLocalDate().equals(date)) {
+          dates.add(date);
+        }
+      }
+    }
+    return dates;
   }
 
   // Whatever else is thrown of a value is a value error like any other, as ruby's

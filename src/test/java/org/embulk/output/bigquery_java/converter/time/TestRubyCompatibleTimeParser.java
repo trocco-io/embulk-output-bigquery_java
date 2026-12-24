@@ -24,6 +24,7 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeParseException;
 import java.util.Arrays;
 import java.util.Iterator;
+import java.util.Locale;
 import java.util.Optional;
 import org.embulk.output.bigquery_java.config.BigqueryColumnOptionType;
 import org.embulk.output.bigquery_java.config.TimeFormatOption;
@@ -139,6 +140,94 @@ public class TestRubyCompatibleTimeParser {
             () -> strptime("2020/05/01 23:00:00", "%Y/%m/%d %H:%M:%S", "Asia/Tokyoo"));
     assertTrue(e.getMessage(), e.getMessage().contains("Asia/Tokyoo"));
     assertThrows(IllegalArgumentException.class, () -> zoneOffset("Asia/Tokyoo", STARTED_AT));
+  }
+
+  // What convert() makes of `src` as a DATE and what the reading alone makes of it (parseDate(),
+  // which convert() skips for a date written as ruby writes it), "ERR" for a value not read.
+  private static String[] dateAndItsReading(String src, String localZone) {
+    RubyCompatibleTimeParser parser =
+        RubyCompatibleTimeParser.of(null, "UTC", STARTED_AT, ZoneId.of(localZone));
+    String[] results = new String[2];
+    try {
+      results[0] = parser.convert(src, DATE);
+    } catch (DateTimeException e) {
+      results[0] = "ERR";
+    }
+    try {
+      LocalDate read = parser.parseDate(src);
+      results[1] =
+          String.format(
+              Locale.ROOT,
+              "%04d-%02d-%02d",
+              read.getYear(),
+              read.getMonthValue(),
+              read.getDayOfMonth());
+    } catch (DateTimeException e) {
+      results[1] = "ERR";
+    }
+    return results;
+  }
+
+  // A date written as ruby writes it is given back without being read, and that is what the
+  // reading would give: every day of these years, in zones with a midnight that daylight saving
+  // time skips (America/Sao_Paulo) and with a whole day skipped (the others but the first two).
+  @Test
+  public void testConvertGivesBackADateWrittenAsRubyWritesItAsTheReadingWould() {
+    String[] zones = {
+      TOKYO, "UTC", "America/Sao_Paulo", "Pacific/Apia", "Pacific/Kiritimati", "Asia/Manila"
+    };
+    int[] years = {1, 1582, 1844, 1845, 1900, 1994, 1995, 2000, 2011, 2018, 2020, 2021, 9999};
+    int givenBack = 0;
+    int read = 0;
+    for (String zone : zones) {
+      for (int year : years) {
+        for (LocalDate date = LocalDate.of(year, 1, 1);
+            date.getYear() == year;
+            date = date.plusDays(1)) {
+          String src =
+              String.format(
+                  Locale.ROOT,
+                  "%04d-%02d-%02d",
+                  date.getYear(),
+                  date.getMonthValue(),
+                  date.getDayOfMonth());
+          String[] results = dateAndItsReading(src, zone);
+          assertEquals(zone + " " + src, results[1], results[0]);
+          if (results[0] == src) {
+            givenBack++;
+          } else {
+            read++;
+          }
+        }
+      }
+    }
+    // The days read are the ones these zones skipped, which are the next day to ruby.
+    assertEquals(3, read);
+    assertTrue(givenBack > 0);
+    assertEquals("2011-12-31", dateAndItsReading("2011-12-30", "Pacific/Apia")[0]);
+    assertEquals("1995-01-01", dateAndItsReading("1994-12-31", "Pacific/Kiritimati")[0]);
+    assertEquals("1845-01-01", dateAndItsReading("1844-12-31", "Asia/Manila")[0]);
+  }
+
+  // Anything else is read as before: a day there is not, other shapes, other digits.
+  @Test
+  public void testConvertReadsADateNotWrittenAsRubyWritesIt() {
+    assertEquals("2020-03-01", convert(null, "2020-02-30", DATE));
+    assertEquals("2021-03-01", convert(null, "2021-02-29", DATE));
+    assertEquals("2020-02-29", convert(null, "2020-02-29", DATE));
+    assertEquals("2020-05-01", convert(null, "2020-5-1", DATE));
+    assertEquals("2020-05-01", convert(null, " 2020-05-01", DATE));
+    assertEquals("2020-05-01", convert(null, "2020-05-01 ", DATE));
+    assertEquals("2020-05-01", convert(null, "2020/05/01", DATE));
+    for (String src :
+        new String[] {
+          "2020-02-30", "2020-04-31", "2020-00-10", "2020-13-01", "2020-05-00", "2020-05-32",
+          "0000-01-01", "1900-02-29", "2020-05-1x", "2020-05-01x", "x020-05-01", "2020_05_01",
+          "2020-05-0\u0661", "\uff12\uff10\uff12\uff10-05-01", "+020-05-01", "",
+        }) {
+      String[] results = dateAndItsReading(src, TOKYO);
+      assertEquals(src, results[1], results[0]);
+    }
   }
 
   // The string_converter as a whole: the text for each type, null for a TIMESTAMP or DATETIME
