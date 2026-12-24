@@ -314,6 +314,8 @@ Loaded data changes in these ways for a configuration that ran before.
 A value with its own offset keeps its date and time as written and only has the offset replaced by `timezone`.
 A `DATE` is read as `Time.parse` reads it, `timestamp_format` not looked at: `12/25/2020` with `%m/%d/%Y` is an error.
 `05/01/2020` with that pattern loads as 2020-01-05 without an error: only a day above 12 fails.
+A `DATE` that BigQuery refused as it was written can load now, so a job that failed on one may succeed.
+That is `2020/05/01`, `20200501`, a date with a time after it (cut to the date), and `2020-02-30` as 2020-03-01.
 `PDT`, `EDT`, `CDT` and `MDT` as a `timezone` are the daylight offsets, as in ruby's table (`PDT` is `-07:00`).
 A `timestamp` column written as `DATE`, `DATETIME` or `STRING` takes the zone's offset at the run's start.
 In a zone with daylight saving time, a value across a change is an hour off, so a `DATE` near midnight can move a day.
