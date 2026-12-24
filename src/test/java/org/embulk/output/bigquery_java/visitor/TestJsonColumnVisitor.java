@@ -5,8 +5,8 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -43,7 +43,7 @@ public class TestJsonColumnVisitor {
   protected static final ConfigMapper CONFIG_MAPPER = CONFIG_MAPPER_FACTORY.createConfigMapper();
 
   @Test
-  public void testBooleanColumn() throws JsonProcessingException {
+  public void testBooleanColumn() throws IOException {
     assertEquals(true, visitColumn(true, JsonColumnVisitor::booleanColumn));
     assertEquals(false, visitColumn(false, JsonColumnVisitor::booleanColumn));
     assertNull(visitColumn(null, JsonColumnVisitor::booleanColumn));
@@ -53,7 +53,7 @@ public class TestJsonColumnVisitor {
   }
 
   @Test
-  public void testLongColumn() throws JsonProcessingException {
+  public void testLongColumn() throws IOException {
     assertEquals(100, visitColumn(100L, JsonColumnVisitor::longColumn));
     assertNull(visitColumn(null, JsonColumnVisitor::longColumn));
 
@@ -62,7 +62,7 @@ public class TestJsonColumnVisitor {
   }
 
   @Test
-  public void testDoubleColumn() throws JsonProcessingException {
+  public void testDoubleColumn() throws IOException {
     assertEquals(100.5, visitColumn(100.5, JsonColumnVisitor::doubleColumn));
     assertNull(visitColumn(null, JsonColumnVisitor::doubleColumn));
 
@@ -71,7 +71,7 @@ public class TestJsonColumnVisitor {
   }
 
   @Test
-  public void testStringColumn() throws JsonProcessingException {
+  public void testStringColumn() throws IOException {
     assertEquals("test", visitColumn("test", JsonColumnVisitor::stringColumn));
     assertEquals("あ", visitColumn("あ", JsonColumnVisitor::stringColumn));
     assertEquals("😄", visitColumn("😄", JsonColumnVisitor::stringColumn));
@@ -83,7 +83,7 @@ public class TestJsonColumnVisitor {
 
   @SuppressWarnings("deprecation")
   @Test
-  public void testTimestampColumn() throws JsonProcessingException {
+  public void testTimestampColumn() throws IOException {
     assertEquals(
         "1970-01-01 00:00:00.000000 +00:00",
         visitColumn(
@@ -99,7 +99,7 @@ public class TestJsonColumnVisitor {
   }
 
   @Test
-  public void testJsonColumn() throws JsonProcessingException {
+  public void testJsonColumn() throws IOException {
     ImmutableMapValueImpl jsonObject =
         new ImmutableMapValueImpl(
             new Value[] {
@@ -126,7 +126,7 @@ public class TestJsonColumnVisitor {
   }
 
   @Test
-  public void testJsonColumnWithJsonTypeDoesNotDoubleEncode() throws JsonProcessingException {
+  public void testJsonColumnWithJsonTypeDoesNotDoubleEncode() throws IOException {
     ImmutableMapValueImpl jsonObject =
         new ImmutableMapValueImpl(
             new Value[] {
@@ -163,7 +163,7 @@ public class TestJsonColumnVisitor {
   }
 
   private Object visitColumn(Object value, BiConsumer<JsonColumnVisitor, Column> visit)
-      throws JsonProcessingException {
+      throws IOException {
     return visitColumn(value, visit, null);
   }
 
@@ -172,7 +172,7 @@ public class TestJsonColumnVisitor {
       Object value,
       BiConsumer<JsonColumnVisitor, Column> visit,
       Function<ConfigSource, ConfigSource> columnOption)
-      throws JsonProcessingException {
+      throws IOException {
     ConfigSource configSource = CONFIG_MAPPER_FACTORY.newConfigSource();
     configSource.set("mode", "replace");
     configSource.set("json_keyfile", LocalFile.ofContent(""));

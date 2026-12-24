@@ -287,7 +287,7 @@ public class TestBigqueryRecordConverter {
     List<BigqueryFieldOption> fields = new ArrayList<>();
     fields.add(createFieldOption("name", "STRING"));
 
-    JsonNode nullNode = OBJECT_MAPPER.nullNode();
+    JsonNode nullNode = OBJECT_MAPPER.getNodeFactory().nullNode();
     JsonNode result = convert(nullNode, fields);
     assertTrue(result.isNull());
   }

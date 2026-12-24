@@ -26,12 +26,15 @@ import static org.embulk.output.bigquery_java.util.BigqueryMockWebServerTestUtil
 import static org.embulk.output.bigquery_java.util.BigqueryMockWebServerTestUtil.tableResponseWithNullableC0;
 import static org.embulk.output.bigquery_java.util.BigqueryMockWebServerTestUtil.tableResponseWithNumRows;
 import static org.embulk.output.bigquery_java.util.BigqueryMockWebServerTestUtil.tableResponseWithOldDescriptionAndPolicyTag;
+import static org.embulk.output.bigquery_java.util.BigqueryMockWebServerTestUtil.tableResponseWithSchemaFields;
 import static org.embulk.output.bigquery_java.util.BigqueryMockWebServerTestUtil.uploadedLines;
 import static org.embulk.output.bigquery_java.util.BigqueryMockWebServerTestUtil.waitForCopyJobResponse;
 import static org.embulk.output.bigquery_java.util.BigqueryMockWebServerTestUtil.waitForQueryJobResponse;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
@@ -39,10 +42,13 @@ import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.RecordedRequest;
 import org.embulk.config.ConfigSource;
@@ -123,11 +129,117 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
     assertAppendDirectRun(c -> c);
   }
 
+  // The pool that runs the loads is shut down with the run: its worker threads would otherwise
+  // stay for the life of the JVM, each keeping the run's Exec session and its page buffer pool.
+  @Test
+  public void testRunLeavesNoLoadThreadBehind() throws Exception {
+    Set<Thread> before = Thread.getAllStackTraces().keySet();
+    assertAppendDirectRun(c -> c);
+
+    // The threads end shortly after the shutdown, not within it.
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+    List<String> left;
+    do {
+      left =
+          Thread.getAllStackTraces().keySet().stream()
+              .filter(t -> !before.contains(t) && t.isAlive())
+              .map(Thread::getName)
+              .filter(name -> name.matches("pool-\\d+-thread-\\d+"))
+              .collect(Collectors.toList());
+      if (left.isEmpty()) {
+        return;
+      }
+      Thread.sleep(50);
+    } while (System.nanoTime() < deadline);
+    fail("load threads left behind: " + left);
+  }
+
   @Test
   public void testRunAppendDirectModeIgnoresConfiguredTempTable() throws Exception {
     // A configured temp_table must not reroute append_direct through a temp table and a
     // WRITE_TRUNCATE copy; ruby sets temp_table to nil for this mode.
     assertAppendDirectRun(c -> c.set("temp_table", "configured_temp"));
+  }
+
+  @Test
+  public void testRunNamesATemplateTableThatIsNotFound() throws Exception {
+    try (RequestCursor requests =
+        runWithMockServerExpectingFailure(
+            c -> c.set("mode", "append_direct").set("template_table", "template"),
+            RuntimeException.class,
+            "(?s).*template table project:dataset\\.template is not found.*",
+            datasetResponse(),
+            errorResponse(404, "Not found: Table project:dataset.template", "notFound"))) {
+      assertGetDataset(requests.next());
+      assertGetTable(requests.next(), "template");
+    }
+  }
+
+  @Test
+  public void testRunNamesATemplateTableThatHasNoSchema() throws Exception {
+    try (RequestCursor requests =
+        runWithMockServerExpectingFailure(
+            c -> c.set("mode", "append_direct").set("template_table", "template"),
+            RuntimeException.class,
+            "(?s).*template table project:dataset\\.template has no schema.*",
+            datasetResponse(),
+            tableResponse())) {
+      assertGetDataset(requests.next());
+      assertGetTable(requests.next(), "template");
+    }
+  }
+
+  @Test
+  public void testRunNamesATemplateTableWhoseSchemaHasNoFields() throws Exception {
+    try (RequestCursor requests =
+        runWithMockServerExpectingFailure(
+            c -> c.set("mode", "append_direct").set("template_table", "template"),
+            RuntimeException.class,
+            "(?s).*template table project:dataset\\.template has no schema.*",
+            datasetResponse(),
+            tableResponseWithSchemaFields("[]"))) {
+      assertGetDataset(requests.next());
+      assertGetTable(requests.next(), "template");
+    }
+  }
+
+  @Test
+  public void testRunCreatesATableFromATemplateWithoutItsPolicyTags() throws Exception {
+    // template_table lends its columns and their descriptions; like ruby, not its policy tags.
+    try (RequestCursor requests =
+        runWithMockServer(
+            c -> c.set("mode", "append_direct").set("template_table", "template"),
+            MockResponses.of(
+                    datasetResponse(),
+                    tableResponseWithOldDescriptionAndPolicyTag(), // the template, to create from
+                    tableResponse(),
+                    tableResponseWithOldDescriptionAndPolicyTag()) // the template, for the load
+                .add(loadAttemptResponses("testjob", null))
+                .add(tableResponse())
+                .toArray())) {
+      assertGetDataset(requests.next());
+
+      assertGetTable(requests.next(), "template");
+
+      RecordedRequest createTable = requests.next();
+      assertPostTables(createTable);
+      JSONObject createdField = firstSchemaField(requestBodyJson(createTable));
+      assertEquals("old-description", createdField.getString("description"));
+      assertFalse(createdField.has("policyTags"));
+
+      assertGetTable(requests.next(), "template");
+
+      LoadAttempt load = assertLoadAttempt(requests, "testjob");
+      JSONObject loadField =
+          jobConfig(load.openUpload, "load")
+              .getJSONObject("schema")
+              .getJSONArray("fields")
+              .getJSONObject(0);
+      assertEquals("old-description", loadField.getString("description"));
+      assertFalse(loadField.has("policyTags"));
+
+      assertGetTable(requests.next(), "table");
+    }
   }
 
   // append_direct has no temp table: autoCreate() creates the destination table directly, load
@@ -705,6 +817,12 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
     // storeCachedSrcFieldsIfNeed() GETs the (pre-existing) destination table right after autoCreate
     // creates the temp table, and updateTableIfNeed() PATCHes the destination afterward (before the
     // temp table delete) to restore the cached description/policy tag onto its post-replace schema.
+    //
+    // Because retain_column_policy_tags is on, a policy tag permission check/clear also runs
+    // against the temp table before the copy: updateTableIfNeed(tempTable) trial-applies the
+    // retained policy tag there (GET+PATCH) so a permission error surfaces before the destination
+    // table is touched, then clearPolicyTags(tempTable) removes it again (GET+PATCH) so the
+    // copy's read of the temp table isn't blocked by the tag.
     try (RequestCursor requests =
         runWithMockServer(
             c ->
@@ -718,6 +836,10 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
                 .add(loadAttemptResponses("testjob", null))
                 .add(
                     tableResponseWithNumRows(1),
+                    tableResponseWithNullableC0(), // the permission check on the temp table
+                    tableResponse(),
+                    tableResponseWithOldDescriptionAndPolicyTag(), // the clear of the tag there
+                    tableResponse(),
                     createCopyJobResponse("testjob"),
                     waitForCopyJobResponse("testjob"),
                     tableResponseWithNullableC0(),
@@ -738,6 +860,21 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
 
       assertGetTable(requests.next(), tempTableId); // getTransactionReport()
 
+      assertGetTable(requests.next(), tempTableId); // updateTableIfNeed(tempTable) permission check
+
+      RecordedRequest tempTagCheck = requests.next();
+      assertPatchTable(tempTagCheck, tempTableId);
+      assertFieldDescriptionAndPolicyTag(
+          firstSchemaField(requestBodyJson(tempTagCheck)), "old-description", "old-policy-tag");
+
+      assertGetTable(requests.next(), tempTableId); // clearPolicyTags(tempTable)
+
+      RecordedRequest tempTagClear = requests.next();
+      assertPatchTable(tempTagClear, tempTableId);
+      JSONObject clearedField = firstSchemaField(requestBodyJson(tempTagClear));
+      assertEquals("old-description", clearedField.getString("description"));
+      assertEquals(0, clearedField.getJSONObject("policyTags").getJSONArray("names").length());
+
       RecordedRequest createJob = requests.next();
       assertPostJobs(createJob);
       JSONObject copyConfig = jobConfig(createJob, "copy");
@@ -754,6 +891,57 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
       assertFieldDescriptionAndPolicyTag(
           firstSchemaField(requestBodyJson(patchRequest)), "old-description", "old-policy-tag");
 
+      assertDeleteTable(requests.next(), tempTableId);
+    }
+  }
+
+  @Test
+  public void testRunReplaceModeLeavesDestinationUntouchedWhenPolicyTagsCannotBeApplied()
+      throws Exception {
+    // The trial PATCH of the retained policy tag onto the temp table is refused: the run fails
+    // there, so no copy job is posted and the destination table is neither overwritten nor
+    // patched. Only the temp table delete (finally) follows.
+    try (RequestCursor requests =
+        runWithMockServerExpectingFailure(
+            c ->
+                c.set("mode", "replace")
+                    .set("retain_column_descriptions", true)
+                    .set("retain_column_policy_tags", true),
+            RuntimeException.class,
+            "(?s).*failed to apply and clear the policy tags on the temp table before the copy,"
+                + " so the table table is left as it was: failed to update table"
+                + " .*LOAD_TEMP_.*_table.*Access Denied.*",
+            MockResponses.of(
+                    datasetResponse(),
+                    tableResponse(),
+                    tableResponseWithOldDescriptionAndPolicyTag())
+                .add(loadAttemptResponses("testjob", null))
+                .add(
+                    tableResponseWithNumRows(1),
+                    tableResponseWithNullableC0(), // the permission check on the temp table
+                    errorResponse(403, "Access Denied", "accessDenied"),
+                    deleteResponse())
+                .toArray())) {
+      assertGetDataset(requests.next());
+
+      RecordedRequest createTempTable = requests.next();
+      assertPostTables(createTempTable);
+      String tempTableId = tableIdOf(requestBodyJson(createTempTable), "tableReference");
+
+      assertGetTable(requests.next(), "table"); // storeCachedSrcFieldsIfNeed()
+
+      assertLoadAttempt(requests, "testjob");
+
+      assertGetTable(requests.next(), tempTableId); // getTransactionReport()
+
+      assertGetTable(requests.next(), tempTableId); // updateTableIfNeed(tempTable) permission check
+
+      RecordedRequest tempTagCheck = requests.next();
+      assertPatchTable(tempTagCheck, tempTableId);
+      assertFieldDescriptionAndPolicyTag(
+          firstSchemaField(requestBodyJson(tempTagCheck)), "old-description", "old-policy-tag");
+
+      // The cursor's close() fails on any further request, such as a copy job.
       assertDeleteTable(requests.next(), tempTableId);
     }
   }
