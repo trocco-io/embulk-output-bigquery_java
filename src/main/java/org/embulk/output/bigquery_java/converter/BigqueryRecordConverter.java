@@ -3,6 +3,7 @@ package org.embulk.output.bigquery_java.converter;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.math.BigDecimal;
 import java.util.List;
 import java.util.Locale;
 import org.embulk.output.bigquery_java.BigqueryUtil;
@@ -95,8 +96,9 @@ public class BigqueryRecordConverter {
     switch (type) {
       case "STRING":
       case "JSON":
-      case "NUMERIC":
         return value;
+      case "NUMERIC":
+        return convertToNumeric(value);
       case "BOOLEAN":
         return convertToBoolean(value);
       case "INTEGER":
@@ -130,42 +132,76 @@ public class BigqueryRecordConverter {
     }
   }
 
+  // A boolean as it is, and the strings "true" and "false" exactly, as ruby compares the value
+  // with them: no other case, and nothing else.
   private static JsonNode convertToBoolean(JsonNode value) {
     if (value.isBoolean()) {
       return value;
     }
-    String str = value.asText();
-    if (str.equalsIgnoreCase("true")) {
+    if (value.isTextual() && value.asText().equals("true")) {
       return BigqueryUtil.getObjectMapper().getNodeFactory().booleanNode(true);
-    } else if (str.equalsIgnoreCase("false")) {
+    }
+    if (value.isTextual() && value.asText().equals("false")) {
       return BigqueryUtil.getObjectMapper().getNodeFactory().booleanNode(false);
     }
-    throw new BigqueryTypeCastException(String.format("%s cannot be converted to BOOLEAN", str));
+    throw new BigqueryTypeCastException(String.format("%s cannot be converted to BOOLEAN", value));
   }
 
+  // ruby's Integer(val) of the value as the JSON has it: an integer as it is, a number with a
+  // fraction without it, a string as RubyNumber reads it. Nothing else, a boolean or an object.
   private static JsonNode convertToInteger(JsonNode value) {
     if (value.isIntegralNumber()) {
       return value;
     }
-    try {
-      long longVal = Long.parseLong(value.asText());
-      return BigqueryUtil.getObjectMapper().getNodeFactory().numberNode(longVal);
-    } catch (NumberFormatException e) {
-      throw new BigqueryTypeCastException(
-          String.format("%s cannot be converted to INTEGER", value.asText()));
+    if (value.isNumber()) {
+      try {
+        return BigqueryStringConverter.integerNode(RubyNumber.integer(value.doubleValue()));
+      } catch (NumberFormatException e) {
+        throw new BigqueryTypeCastException(
+            String.format("%s cannot be converted to INTEGER", value));
+      }
     }
+    if (value.isTextual()) {
+      return BigqueryStringConverter.toIntegerNode(value.asText());
+    }
+    throw new BigqueryTypeCastException(String.format("%s cannot be converted to INTEGER", value));
   }
 
+  // ruby's Float(val), likewise: an integer becomes the Float nearest to it.
   private static JsonNode convertToFloat(JsonNode value) {
     if (value.isFloatingPointNumber()) {
+      // A number too large in the JSON is an infinity already, 1e400.
+      if (Double.isInfinite(value.doubleValue())) {
+        throw new BigqueryTypeCastException(
+            String.format("%s cannot be converted to FLOAT", value));
+      }
       return value;
     }
-    try {
-      double doubleVal = Double.parseDouble(value.asText());
-      return BigqueryUtil.getObjectMapper().getNodeFactory().numberNode(doubleVal);
-    } catch (NumberFormatException e) {
-      throw new BigqueryTypeCastException(
-          String.format("%s cannot be converted to FLOAT", value.asText()));
+    if (value.isNumber()) {
+      return BigqueryStringConverter.floatNode(RubyNumber.toFloat(value.bigIntegerValue()), value);
     }
+    if (value.isTextual()) {
+      return BigqueryStringConverter.toFloatNode(value.asText());
+    }
+    throw new BigqueryTypeCastException(String.format("%s cannot be converted to FLOAT", value));
+  }
+
+  // ruby's BigDecimal(val.to_s) of the value as the JSON has it: a string as RubyDecimal reads
+  // it, an integer as it is, and a number with a fraction or an exponent by the digits ruby
+  // writes a Float with. Anything else, a boolean, an object or an array, is 0 there, its to_s
+  // beginning with no number: here too. Rounded to the default scale, not to the RECORD
+  // column's `scale` as in ruby.
+  private static JsonNode convertToNumeric(JsonNode value) {
+    RubyDecimal decimal;
+    if (value.isTextual()) {
+      decimal = RubyDecimal.parse(value.asText());
+    } else if (value.isIntegralNumber()) {
+      decimal = RubyDecimal.of(new BigDecimal(value.bigIntegerValue()));
+    } else if (value.isNumber()) {
+      decimal = RubyDecimal.of(value.doubleValue());
+    } else {
+      decimal = RubyDecimal.of(BigDecimal.ZERO);
+    }
+    return BigqueryStringConverter.numericNode(decimal, BigqueryStringConverter.DEFAULT_SCALE);
   }
 }

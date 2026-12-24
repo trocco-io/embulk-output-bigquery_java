@@ -13,6 +13,7 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.math.BigDecimal;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -109,6 +110,116 @@ public class TestBigqueryStringConverter {
     convert(node, "1.0", FLOAT, columnOption);
 
     assertEquals(1.0, node.get("key").asDouble(), 0);
+  }
+
+  // As ruby compares the value with 'true' and 'false': in lower case only.
+  @Test
+  public void testConvertStringToBoolean_takesTrueAndFalseExactly() {
+    ObjectNode node = BigqueryUtil.getObjectMapper().createObjectNode();
+
+    convert(node, "true", BigqueryColumnOptionType.BOOLEAN, null);
+    assertEquals("{\"key\":true}", node.toString());
+    convert(node, "false", BigqueryColumnOptionType.BOOLEAN, null);
+    assertEquals("{\"key\":false}", node.toString());
+    convert(node, null, BigqueryColumnOptionType.BOOLEAN, null);
+    assertEquals("{\"key\":null}", node.toString());
+
+    for (String src : new String[] {"TRUE", "True", "False", " true", "1", ""}) {
+      BigqueryTypeCastException e =
+          assertThrows(
+              src,
+              BigqueryTypeCastException.class,
+              () -> convert(node, src, BigqueryColumnOptionType.BOOLEAN, null));
+      assertEquals(src + " cannot be converted to BOOLEAN", e.getMessage());
+    }
+  }
+
+  // The reading itself is TestRubyNumber's. Here: that INTEGER and FLOAT go through it, and what
+  // becomes of null, of a value it can't read and of one too large.
+  @Test
+  public void testConvertStringToInt_readsAsRubyInteger() {
+    ObjectNode node = BigqueryUtil.getObjectMapper().createObjectNode();
+
+    convert(node, " 1_000\n", INTEGER, null);
+    assertEquals("{\"key\":1000}", node.toString());
+
+    convert(node, "0x1A", INTEGER, null);
+    assertEquals("{\"key\":26}", node.toString());
+
+    convert(node, "010", INTEGER, null);
+    assertEquals("{\"key\":8}", node.toString());
+  }
+
+  @Test
+  public void testConvertStringToInt_keepsAValueLargerThanAnInt() {
+    ObjectNode node = BigqueryUtil.getObjectMapper().createObjectNode();
+
+    convert(node, "9223372036854775807", INTEGER, null);
+    assertEquals("{\"key\":9223372036854775807}", node.toString());
+
+    // Past an INTEGER's range: written as it is, for BigQuery to refuse.
+    convert(node, "9223372036854775808", INTEGER, null);
+    assertEquals("{\"key\":9223372036854775808}", node.toString());
+  }
+
+  @Test
+  public void testConvertStringToInt_null() {
+    ObjectNode node = BigqueryUtil.getObjectMapper().createObjectNode();
+
+    convert(node, null, INTEGER, null);
+
+    assertTrue(node.get("key").isNull());
+  }
+
+  @Test
+  public void testConvertStringToInt_notAnInteger() {
+    ObjectNode node = BigqueryUtil.getObjectMapper().createObjectNode();
+
+    for (String src : new String[] {"", "1.0", "1e3", "08", "abc", "1 2"}) {
+      BigqueryTypeCastException e =
+          assertThrows(
+              src, BigqueryTypeCastException.class, () -> convert(node, src, INTEGER, null));
+      assertEquals(src + " cannot be converted to INTEGER", e.getMessage());
+    }
+  }
+
+  @Test
+  public void testConvertStringToFloat_readsAsRubyFloat() {
+    ObjectNode node = BigqueryUtil.getObjectMapper().createObjectNode();
+
+    // A double, not a float: every digit that ruby keeps.
+    convert(node, "0.30000000000000004", FLOAT, null);
+    assertEquals("{\"key\":0.30000000000000004}", node.toString());
+
+    convert(node, " 1_000.5 ", FLOAT, null);
+    assertEquals("{\"key\":1000.5}", node.toString());
+
+    convert(node, "1e3", FLOAT, null);
+    assertEquals("{\"key\":1000.0}", node.toString());
+
+    convert(node, "10", FLOAT, null);
+    assertEquals("{\"key\":10.0}", node.toString());
+  }
+
+  @Test
+  public void testConvertStringToFloat_null() {
+    ObjectNode node = BigqueryUtil.getObjectMapper().createObjectNode();
+
+    convert(node, null, FLOAT, null);
+
+    assertTrue(node.get("key").isNull());
+  }
+
+  @Test
+  public void testConvertStringToFloat_notAFloat() {
+    ObjectNode node = BigqueryUtil.getObjectMapper().createObjectNode();
+
+    // The last two: an infinity, which ruby reads and then can't write as JSON.
+    for (String src : new String[] {"", "1.", "NaN", "Infinity", "1f", "abc", "1e400", "-1e400"}) {
+      BigqueryTypeCastException e =
+          assertThrows(src, BigqueryTypeCastException.class, () -> convert(node, src, FLOAT, null));
+      assertEquals(src + " cannot be converted to FLOAT", e.getMessage());
+    }
   }
 
   // The reading itself (offsets, zone names, the shapes of a date) is
@@ -368,6 +479,104 @@ public class TestBigqueryStringConverter {
 
     convert(node, "2020/05/01 00:00:00.000000 +09:00", TIMESTAMP, columnOption);
     assertEquals("2020/05/01 00:00:00.000000 +09:00", node.get("key").asText());
+  }
+
+  // The reading itself is TestRubyNumber's. Here: that a NUMERIC goes through it and is rounded
+  // up to the scale, and what becomes of null, of a text that is no number and of a NaN.
+  @Test
+  public void testConvertStringToNumeric_readsAsRubyBigDecimal() {
+    assertNumeric(new BigDecimal("1000.5"), " 1_000.5 ", 9);
+    assertNumeric(new BigDecimal("1000"), "1d3", 9);
+    assertNumeric(new BigDecimal("0.12345679"), "0.1234567891", 9);
+    assertNumeric(new BigDecimal("-0.123456789"), "-0.1234567899", 9);
+    assertNumeric(new BigDecimal("1.56"), "1.551", 2);
+    assertNumeric(new BigDecimal("-1.55"), "-1.559", 2);
+    assertNumeric(new BigDecimal("2"), "1.5", 0);
+  }
+
+  // Ruby's BigDecimal() refuses no text: the number it begins with, and 0 with none.
+  @Test
+  public void testConvertStringToNumeric_readsWhatATextBeginsWith() {
+    assertNumeric(new BigDecimal("1"), "1,000", 9);
+    assertNumeric(new BigDecimal("1.5"), "1.5abc", 9);
+    assertNumeric(BigDecimal.ZERO, "abc", 9);
+    assertNumeric(BigDecimal.ZERO, "", 9);
+    assertNumeric(BigDecimal.ZERO, "0x1A", 9);
+  }
+
+  // Whichever Jackson writes it: the one this ships with strips the zeros itself, a later one
+  // keeps them.
+  @Test
+  public void testConvertStringToNumeric_writesNoZeroAtTheEnd() {
+    ObjectNode node = BigqueryUtil.getObjectMapper().createObjectNode();
+
+    convert(node, "1.50", NUMERIC, numericOption(9));
+    assertEquals("{\"key\":1.5}", node.toString());
+    convert(node, "100", NUMERIC, numericOption(9));
+    assertEquals("{\"key\":1E+2}", node.toString());
+    convert(node, "0.000", NUMERIC, numericOption(9));
+    assertEquals("{\"key\":0}", node.toString());
+    convert(node, "abc", NUMERIC, numericOption(9));
+    assertEquals("{\"key\":0}", node.toString());
+    convert(node, "1.5e-2147483647", NUMERIC, numericOption(9));
+    assertEquals("{\"key\":0}", node.toString());
+  }
+
+  // A number far too small to round by dividing it: read at once, where JRuby fails to round it.
+  @Test(timeout = 10000)
+  public void testConvertStringToNumeric_roundsANumberWithAnExponentInTheBillions() {
+    ObjectNode node = BigqueryUtil.getObjectMapper().createObjectNode();
+
+    convert(node, "1e-1000000000", NUMERIC, numericOption(9));
+    assertEquals("{\"key\":1E-9}", node.toString());
+    convert(node, "-1e-1000000000", NUMERIC, numericOption(9));
+    assertEquals("{\"key\":0}", node.toString());
+  }
+
+  // BigDecimal can't strip the zeros of this one, at the end of its exponent's range.
+  @Test
+  public void testConvertStringToNumeric_keepsTheZerosItCannotStrip() {
+    ObjectNode node = BigqueryUtil.getObjectMapper().createObjectNode();
+
+    convert(node, "100e2147483647", NUMERIC, numericOption(9));
+    assertEquals("{\"key\":1.00E+2147483649}", node.toString());
+    convert(node, "10e2147483647", NUMERIC, numericOption(9));
+    assertEquals("{\"key\":1E+2147483648}", node.toString());
+  }
+
+  @Test
+  public void testConvertStringToNumeric_nullAndNotANumber() {
+    ObjectNode node = BigqueryUtil.getObjectMapper().createObjectNode();
+
+    convert(node, null, NUMERIC, numericOption(9));
+    assertEquals("{\"key\":null}", node.toString());
+
+    // As ruby writes them, for BigQuery to refuse.
+    convert(node, "NaN", NUMERIC, numericOption(9));
+    assertEquals("{\"key\":\"NaN\"}", node.toString());
+    convert(node, "-Infinity", NUMERIC, numericOption(9));
+    assertEquals("{\"key\":\"-Infinity\"}", node.toString());
+    convert(node, "1e99999999999", NUMERIC, numericOption(9));
+    assertEquals("{\"key\":\"Infinity\"}", node.toString());
+  }
+
+  private void assertNumeric(BigDecimal expected, String src, int scale) {
+    assertEquals(src, 0, expected.compareTo(numeric(src, scale)));
+  }
+
+  // The value a text is read into.
+  private BigDecimal numeric(String src, int scale) {
+    ObjectNode node = BigqueryUtil.getObjectMapper().createObjectNode();
+    convert(node, src, NUMERIC, numericOption(scale));
+    return node.get("key").decimalValue();
+  }
+
+  private BigqueryColumnOption numericOption(int scale) {
+    ConfigSource configSource = embulk.newConfig();
+    configSource.set("type", "NUMERIC");
+    configSource.set("name", "key");
+    configSource.set("scale", scale);
+    return CONFIG_MAPPER.map(configSource, BigqueryColumnOption.class);
   }
 
   @Test
