@@ -21,6 +21,7 @@ import com.google.cloud.bigquery.JobId;
 import com.google.cloud.bigquery.JobInfo;
 import com.google.cloud.bigquery.JobStatistics;
 import com.google.cloud.bigquery.LegacySQLTypeName;
+import com.google.cloud.bigquery.PolicyTags;
 import com.google.cloud.bigquery.QueryJobConfiguration;
 import com.google.cloud.bigquery.StandardSQLTypeName;
 import com.google.cloud.bigquery.StandardTableDefinition;
@@ -340,14 +341,21 @@ public class BigqueryClient {
   }
 
   public void updateTableIfNeed() {
-    Table table = this.getTable(task.getTable());
+    updateTableIfNeed(task.getTable());
+  }
+
+  // targetTable lets callers patch a table other than task.getTable(), e.g. to trial-apply
+  // policy tags to the temp table before copying into the destination table (see
+  // BigqueryJavaOutputPlugin's policy tag permission check for mode:replace).
+  public void updateTableIfNeed(String targetTable) {
+    Table table = this.getTable(targetTable);
     if (table == null) {
       // getTable() maps a 404 to null. The table was there to load into, so this is reported
       // rather than dereferenced.
       throw new BigqueryException(
           String.format(
               "failed to update table %s:%s.%s: it does not exist",
-              destinationProject, destinationDataset, task.getTable()));
+              destinationProject, destinationDataset, targetTable));
     }
     com.google.cloud.bigquery.Schema schema = table.getDefinition().getSchema();
     if (schema == null) {
@@ -361,19 +369,106 @@ public class BigqueryClient {
     try {
       bigquery.update(
           TableInfo.newBuilder(
-                  table.getTableId(),
+                  TableId.of(destinationProject, destinationDataset, targetTable),
                   StandardTableDefinition.newBuilder().setSchema(patchSchema).build())
               .build());
     } catch (BigQueryException e) {
       logger.error(
           String.format(
               "embulk-output-bigquery: update_table(%s:%s.%s)",
-              destinationProject, destinationDataset, task.getTable()));
+              destinationProject, destinationDataset, targetTable));
       throw new BigqueryException(
           String.format(
               "failed to update table %s:%s.%s, response: %s",
-              destinationProject, destinationDataset, task.getTable(), e));
+              destinationProject, destinationDataset, targetTable, e),
+          e);
     }
+  }
+
+  // Removes policy tags from a table's schema. Used to let a copy from the temp table succeed
+  // for users who can apply policy tags (Policy Tag Admin) but cannot read policy-tagged data:
+  // after the permission check in updateTableIfNeed() confirms tags can be applied, the tags are
+  // cleared again here so the temp table can be read during copy(), then re-applied to the
+  // destination table by the final updateTableIfNeed() call.
+  public void clearPolicyTags(String targetTable) {
+    Table table = this.getTable(targetTable);
+    if (table == null) {
+      // getTable() maps a 404 to null, as in updateTableIfNeed(String).
+      throw new BigqueryException(
+          String.format(
+              "failed to clear policy tags on table %s:%s.%s: it does not exist",
+              destinationProject, destinationDataset, targetTable));
+    }
+    com.google.cloud.bigquery.Schema schema = table.getDefinition().getSchema();
+    // No tag to clear: no patch, rather than one that changes nothing.
+    if (schema == null || !hasPolicyTags(schema.getFields())) {
+      return;
+    }
+    com.google.cloud.bigquery.Schema clearedSchema =
+        com.google.cloud.bigquery.Schema.of(clearPolicyTagsFromFields(schema.getFields()));
+    try {
+      bigquery.update(
+          TableInfo.newBuilder(
+                  TableId.of(destinationProject, destinationDataset, targetTable),
+                  StandardTableDefinition.newBuilder().setSchema(clearedSchema).build())
+              .build());
+    } catch (BigQueryException e) {
+      logger.error(
+          String.format(
+              "embulk-output-bigquery: clear_policy_tags(%s:%s.%s)",
+              destinationProject, destinationDataset, targetTable));
+      throw new BigqueryException(
+          String.format(
+              "failed to clear policy tags on table %s:%s.%s, response: %s",
+              destinationProject, destinationDataset, targetTable, e),
+          e);
+    }
+  }
+
+  // Whether any field, at any nesting depth, carries a policy tag.
+  static boolean hasPolicyTags(FieldList fields) {
+    for (Field field : fields) {
+      PolicyTags policyTags = field.getPolicyTags();
+      if (policyTags != null && policyTags.getNames() != null && !policyTags.getNames().isEmpty()) {
+        return true;
+      }
+      if (field.getSubFields() != null && hasPolicyTags(field.getSubFields())) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // For creating a table: sets the policy tags of every field to null, at any nesting depth, so
+  // that the request carries no policy tag setting and the table is created without any.
+  static List<Field> omitPolicyTagsFromFields(FieldList fields) {
+    return replacePolicyTags(fields, null);
+  }
+
+  // For updating a table: sets the policy tags of every tagged field to an empty list of names,
+  // at any nesting depth, so that the PATCH overwrites the tags with nothing. Null would not do
+  // here: an update skips a field whose policy tags are null and leaves its tags in place.
+  public static List<Field> clearPolicyTagsFromFields(FieldList fields) {
+    return replacePolicyTags(
+        fields, PolicyTags.newBuilder().setNames(Collections.emptyList()).build());
+  }
+
+  // Puts `replacement` in place of the policy tags of every field that has them, at any nesting
+  // depth. A field without policy tags is left as it is.
+  private static List<Field> replacePolicyTags(FieldList fields, PolicyTags replacement) {
+    List<Field> replaced = new ArrayList<>();
+    for (Field field : fields) {
+      Field.Builder fieldBuilder = field.toBuilder();
+      if (field.getPolicyTags() != null) {
+        fieldBuilder.setPolicyTags(replacement);
+      }
+      if (field.getSubFields() != null) {
+        fieldBuilder.setType(
+            field.getType(), FieldList.of(replacePolicyTags(field.getSubFields(), replacement)));
+      }
+      replaced.add(fieldBuilder.build());
+    }
+    return replaced;
   }
 
   public static com.google.cloud.bigquery.Schema buildPatchSchema(
@@ -1295,7 +1390,25 @@ public class BigqueryClient {
 
     if (task.getTemplateTable().isPresent()) {
       Table table = getTable(task.getTemplateTable().get());
-      return table.getDefinition().getSchema();
+      // getTable() maps a 404 to null. Named here, not left to a NullPointerException.
+      if (table == null) {
+        throw new BigqueryException(
+            String.format(
+                "template table %s:%s.%s is not found",
+                destinationProject, destinationDataset, task.getTemplateTable().get()));
+      }
+      // A response with a schema but no fields in it is read as an empty list, not as null.
+      if (table.getDefinition().getSchema() == null
+          || table.getDefinition().getSchema().getFields().isEmpty()) {
+        throw new BigqueryException(
+            String.format(
+                "template table %s:%s.%s has no schema",
+                destinationProject, destinationDataset, task.getTemplateTable().get()));
+      }
+      // The template lends its columns, not its access control: as in ruby, its policy tags are
+      // left behind. A table gets policy tags only from retain_column_policy_tags.
+      return com.google.cloud.bigquery.Schema.of(
+          omitPolicyTagsFromFields(table.getDefinition().getSchema().getFields()));
     }
 
     List<Field> fields = new ArrayList<>();

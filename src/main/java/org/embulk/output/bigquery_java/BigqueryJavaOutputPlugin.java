@@ -134,6 +134,35 @@ public class BigqueryJavaOutputPlugin implements OutputPlugin {
               JobInfo.WriteDisposition.WRITE_TRUNCATE);
         }
       }
+      if (task.getTempTable().isPresent()
+          && task.getMode().equals("replace")
+          && task.getRetainColumnPolicyTags()) {
+        // Policy tag permission check on temp table before copying to destination table: if
+        // the caller can't actually apply these policy tags, fail here so the destination
+        // table is left unchanged rather than overwritten first (see
+        // BigqueryClient#updateTableIfNeed).
+        try {
+          logger.info("embulk-output-bigquery: checking policy tag permissions on temp table");
+          client.updateTableIfNeed(task.getTempTable().get());
+          // Some roles (e.g. Policy Tag Admin) can apply policy tags but not read policy-tagged
+          // data, which would make the copy below fail. Clear the tags now that the permission
+          // check above passed; the final updateTableIfNeed() call re-applies them to the
+          // destination table.
+          logger.info("embulk-output-bigquery: clearing policy tags from temp table before copy");
+          client.clearPolicyTags(task.getTempTable().get());
+        } catch (RuntimeException e) {
+          // The underlying message names only the temp table; say which step this was and that
+          // the destination table has not been replaced. The cause need not be a permission.
+          throw new BigqueryException(
+              String.format(
+                  "failed to apply and clear the policy tags on the temp table before the copy,"
+                      + " so the table %s is left as it was: %s",
+                  // An exception without a message (a NullPointerException, say) by its name.
+                  task.getTable(), e.getMessage() != null ? e.getMessage() : e.toString()),
+              e);
+        }
+      }
+
       if (task.getTempTable().isPresent()) {
         if (task.getMode().equals("merge")) {
           client.merge(
