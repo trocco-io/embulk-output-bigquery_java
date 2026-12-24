@@ -2,26 +2,19 @@ package org.embulk.output.bigquery_java.converter;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
-import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
-import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import org.embulk.config.ConfigSource;
 import org.embulk.output.bigquery_java.BigqueryUtil;
 import org.embulk.output.bigquery_java.config.BigqueryFieldOption;
-import org.embulk.output.bigquery_java.config.PluginTask;
-import org.embulk.output.bigquery_java.converter.time.RubyCompatibleTimeParserFactory;
-import org.embulk.output.bigquery_java.exception.BigqueryTypeCastException;
 import org.embulk.util.config.ConfigMapper;
 import org.embulk.util.config.ConfigMapperFactory;
-import org.embulk.util.config.units.LocalFile;
 import org.junit.Test;
 
 public class TestBigqueryRecordConverter {
@@ -30,35 +23,9 @@ public class TestBigqueryRecordConverter {
 
   private static final ConfigMapper CONFIG_MAPPER = CONFIG_MAPPER_FACTORY.createConfigMapper();
   private static final ObjectMapper OBJECT_MAPPER = BigqueryUtil.getObjectMapper();
-  private static final Instant STARTED_AT = Instant.parse("2020-05-01T00:00:00Z");
-  private static final RubyCompatibleTimeParserFactory TIME_PARSER_FACTORY =
-      new RubyCompatibleTimeParserFactory(STARTED_AT, "UTC", "%Y-%m-%d %H:%M:%S.%6N");
 
-  // The parsers of a task whose default_timezone matters to the test.
-  private static RubyCompatibleTimeParserFactory factoryOf(PluginTask task) {
-    return new RubyCompatibleTimeParserFactory(
-        STARTED_AT, task.getDefaultTimezone(), task.getDefaultTimestampFormat());
-  }
-
-  // BigqueryRecordConverter.convertRecordValue with the parsers of a UTC run.
   private static JsonNode convert(JsonNode data, List<BigqueryFieldOption> fields) {
-    return BigqueryRecordConverter.convertRecordValue(data, fields, TIME_PARSER_FACTORY);
-  }
-
-  private PluginTask createTask() {
-    return createTask("UTC");
-  }
-
-  private PluginTask createTask(String defaultTimezone) {
-    ConfigSource configSource = CONFIG_MAPPER_FACTORY.newConfigSource();
-    configSource.set("mode", "replace");
-    configSource.set("json_keyfile", LocalFile.ofContent(""));
-    configSource.set("dataset", "test");
-    configSource.set("table", "test");
-    configSource.set("source_format", "NEWLINE_DELIMITED_JSON");
-    configSource.set("default_timestamp_format", "%Y-%m-%d %H:%M:%S.%6N %:z");
-    configSource.set("default_timezone", defaultTimezone);
-    return CONFIG_MAPPER.map(configSource, PluginTask.class);
+    return BigqueryRecordConverter.convertRecordValue(data, fields);
   }
 
   private BigqueryFieldOption createFieldOption(String name, String type) {
@@ -156,42 +123,6 @@ public class TestBigqueryRecordConverter {
 
     JsonNode result = convert(data, fields);
     assertEquals(3.14, result.get("value").asDouble(), 0.001);
-  }
-
-  @Test
-  public void testConvertTimestampField() throws Exception {
-    ObjectNode data = OBJECT_MAPPER.createObjectNode();
-    data.put("created_at", "2020/05/01 12:00:00");
-
-    List<BigqueryFieldOption> fields = new ArrayList<>();
-    fields.add(createFieldOption("created_at", "TIMESTAMP", "%Y/%m/%d %H:%M:%S"));
-
-    JsonNode result = convert(data, fields);
-    assertEquals("2020-05-01 12:00:00.000000 +00:00", result.get("created_at").asText());
-  }
-
-  @Test
-  public void testConvertDatetimeField() throws Exception {
-    ObjectNode data = OBJECT_MAPPER.createObjectNode();
-    data.put("updated_at", "2020/05/01 12:00:00");
-
-    List<BigqueryFieldOption> fields = new ArrayList<>();
-    fields.add(createFieldOption("updated_at", "DATETIME", "%Y/%m/%d %H:%M:%S"));
-
-    JsonNode result = convert(data, fields);
-    assertEquals("2020-05-01 12:00:00.000000", result.get("updated_at").asText());
-  }
-
-  @Test
-  public void testConvertDateField() throws Exception {
-    ObjectNode data = OBJECT_MAPPER.createObjectNode();
-    data.put("birth_date", "2020/05/01");
-
-    List<BigqueryFieldOption> fields = new ArrayList<>();
-    fields.add(createFieldOption("birth_date", "DATE", "%Y/%m/%d"));
-
-    JsonNode result = convert(data, fields);
-    assertEquals("2020-05-01", result.get("birth_date").asText());
   }
 
   @Test
@@ -337,117 +268,23 @@ public class TestBigqueryRecordConverter {
     assertEquals(2, result.get(1).get("count").asLong());
   }
 
+  // A nested time field is left as it is, whatever it holds: users must care of BQ format by
+  // themselves. (A `timestamp_format` on a TIMESTAMP or a DATETIME one is refused by the
+  // transaction; here it is not looked at.)
   @Test
-  public void testConvertTimestampField_usesDefaultTimezone() throws Exception {
-    PluginTask task = createTask("Asia/Tokyo");
-
+  public void testLeavesATimeFieldAsItIs() throws Exception {
     ObjectNode data = OBJECT_MAPPER.createObjectNode();
     data.put("created_at", "2020/05/01 12:00:00");
+    data.put("updated_at", 1588374000);
+    data.put("birth_date", "2020/05/01");
+    data.put("other_date", "not a date");
 
     List<BigqueryFieldOption> fields = new ArrayList<>();
-    fields.add(createFieldOption("created_at", "TIMESTAMP", "%Y/%m/%d %H:%M:%S"));
+    fields.add(createFieldOption("created_at", "TIMESTAMP"));
+    fields.add(createFieldOption("updated_at", "datetime"));
+    fields.add(createFieldOption("birth_date", "DATE"));
+    fields.add(createFieldOption("other_date", "DATE", "%Y/%m/%d"));
 
-    JsonNode result = BigqueryRecordConverter.convertRecordValue(data, fields, factoryOf(task));
-    assertEquals("2020-05-01 12:00:00.000000 +09:00", result.get("created_at").asText());
-  }
-
-  // A nested field is read as ruby reads a string column (the same string_converter): the wall
-  // clock of an input with its own offset is kept and the offset swapped for the timezone.
-  @Test
-  public void testConvertTimestampField_keepsTheWallClockOfAnInputWithAnOffset() throws Exception {
-    PluginTask task = createTask("Asia/Tokyo");
-
-    ObjectNode data = OBJECT_MAPPER.createObjectNode();
-    data.put("created_at", "2020/05/01 23:00:00 +0000");
-    data.put("updated_at", "2020/05/01 23:00:00 +0000");
-    data.put("birth_date", "2020/05/01 23:00:00 +0000");
-
-    String format = "%Y/%m/%d %H:%M:%S %z";
-    List<BigqueryFieldOption> fields =
-        Arrays.asList(
-            createFieldOption("created_at", "TIMESTAMP", format),
-            createFieldOption("updated_at", "DATETIME", format),
-            createFieldOption("birth_date", "DATE", format));
-
-    JsonNode result = BigqueryRecordConverter.convertRecordValue(data, fields, factoryOf(task));
-    assertEquals("2020-05-01 23:00:00.000000 +09:00", result.get("created_at").asText());
-    assertEquals("2020-05-01 23:00:00.000000", result.get("updated_at").asText());
-    assertEquals("2020-05-01", result.get("birth_date").asText());
-  }
-
-  // Through the record: ruby's RECORD converter raises for the whole record when a field's
-  // converter does, and so does convertRecordValue(), instead of keeping the value for BigQuery
-  // to reject at load time.
-  @Test
-  public void testConvertRecordValue_rejectsANestedTimeValueThePatternDoesNotRead()
-      throws Exception {
-    ObjectNode data = OBJECT_MAPPER.createObjectNode();
-    data.put("created_at", "not a time");
-
-    List<BigqueryFieldOption> fields =
-        Arrays.asList(createFieldOption("created_at", "TIMESTAMP", "%Y/%m/%d %H:%M:%S"));
-
-    assertThrows(BigqueryTypeCastException.class, () -> convert(data, fields));
-  }
-
-  // As ruby, a DATE is read with Time.parse whether or not timestamp_format is set.
-  @Test
-  public void testConvertDateField_readsTheDateWithoutTimestampFormat() throws Exception {
-    ObjectNode data = OBJECT_MAPPER.createObjectNode();
-    data.put("birth_date", "2020/05/01");
-    data.put("other_date", "01/05/2020");
-
-    List<BigqueryFieldOption> fields =
-        Arrays.asList(
-            createFieldOption("birth_date", "DATE"),
-            createFieldOption("other_date", "DATE", "%Y-%m-%d"));
-
-    JsonNode result = convert(data, fields);
-    assertEquals("2020-05-01", result.get("birth_date").asText());
-    assertEquals("2020-05-01", result.get("other_date").asText());
-  }
-
-  // Ruby's Time.parse and Time.strptime take a String only, so a number, a boolean or an object
-  // in a nested time field is a type-cast error there, not read as its text.
-  @Test
-  public void testConvertTimeField_rejectsANodeThatIsNotText() throws Exception {
-    List<BigqueryFieldOption> fields = Arrays.asList(createFieldOption("d", "DATE"));
-
-    ObjectNode number = OBJECT_MAPPER.createObjectNode();
-    number.put("d", 20200501);
-    BigqueryTypeCastException e =
-        assertThrows(BigqueryTypeCastException.class, () -> convert(number, fields));
-    assertEquals("20200501 cannot be converted to DATE", e.getMessage());
-
-    ObjectNode object = OBJECT_MAPPER.createObjectNode();
-    object.set("d", OBJECT_MAPPER.createObjectNode().put("x", 1));
-    e = assertThrows(BigqueryTypeCastException.class, () -> convert(object, fields));
-    assertEquals("{\"x\":1} cannot be converted to DATE", e.getMessage());
-
-    ObjectNode bool = OBJECT_MAPPER.createObjectNode();
-    bool.put("d", true);
-    assertThrows(BigqueryTypeCastException.class, () -> convert(bool, fields));
-
-    ObjectNode text = OBJECT_MAPPER.createObjectNode();
-    text.put("d", "20200501");
-    assertEquals("2020-05-01", convert(text, fields).get("d").asText());
-  }
-
-  // Only where the value is read: a TIMESTAMP or DATETIME with no timestamp_format is left as it
-  // is, a number included (ruby: `val`), and read with one.
-  @Test
-  public void testConvertTimeField_leavesANumberAsItIsWhenNothingReadsIt() throws Exception {
-    ObjectNode data = OBJECT_MAPPER.createObjectNode();
-    data.put("ts", 1588374000);
-    data.put("dt", 1588374000);
-
-    List<BigqueryFieldOption> asIs =
-        Arrays.asList(createFieldOption("ts", "TIMESTAMP"), createFieldOption("dt", "DATETIME"));
-    JsonNode result = convert(data, asIs);
-    assertEquals(1588374000, result.get("ts").asLong());
-    assertEquals(1588374000, result.get("dt").asLong());
-
-    List<BigqueryFieldOption> read = Arrays.asList(createFieldOption("ts", "TIMESTAMP", "%s"));
-    assertThrows(BigqueryTypeCastException.class, () -> convert(data, read));
+    assertEquals(data, convert(data, fields));
   }
 }

@@ -202,94 +202,88 @@ public class TestBigqueryConfigValidator extends BigqueryConfigTestBase {
     BigqueryConfigValidator.validate(taskWith(c -> c.set("retries", -1)), STRING_COLUMNS);
   }
 
-  // Ruby checks every timezone, nested fields included, when the transaction makes the
-  // converters, whatever the column's type: an unknown one fails before anything is read.
+  // A timezone is an offset, a region name or UTC: the default's and a column's of any type.
   @Test
   public void validateTimeOptions_timezones() {
     validateTimeOptions(c -> c.set("default_timezone", "Asia/Tokyo"));
     validateOptions(
         columnOptionWithTimezone("s", "STRING", "+09:00"),
-        nested(columnOptionWithTimezone("ts", "TIMESTAMP", "UTC")));
+        columnOptionWithTimezone("ts", "TIMESTAMP", "UTC"));
   }
 
-  // What the converters would refuse on the first value is a ConfigException in the transaction,
-  // with the name in the message: a timezone ruby's TimeWithZone doesn't take (the default's, a
-  // column's of any type, a nested field's), a java: letter DateTimeFormatter doesn't know, a
-  // java: zone letter that isn't an offset, a pattern that reads no field of a time.
+  // Any other is a ConfigException in the transaction, with the name in the message: a region
+  // there is not, and an abbreviation, which ruby takes (PDT) or embulk's own table did (JST).
   @Test
-  public void validateTimeOptions_refusesWhatTheConvertersWouldRefuse() {
+  public void validateTimeOptions_refusesATimezoneThatIsNotTaken() {
     refuses("Asia/Tokyoo", c -> c.set("default_timezone", "Asia/Tokyoo"));
+    refuses("JST", c -> c.set("default_timezone", "JST"));
     refusesOption("Asia/Tokyoo", columnOptionWithTimezone("s", "STRING", "Asia/Tokyoo"));
-    refusesOption("Asia/Tokyoo", nested(columnOptionWithTimezone("t", "TIMESTAMP", "Asia/Tokyoo")));
-    refuses("java:yyyy-MM-dd bb", () -> validateDefault("java:yyyy-MM-dd bb"));
-    refusesOption("java:yyyy bb", nested(optionWithFormat("ts", "TIMESTAMP", "java:yyyy bb")));
-    refusesFormat("Non-offset zone IDs", "java:uuuu-MM-dd HH:mm:ss VV");
-    refusesFormat("Non-offset zone IDs", "java:uuuu-MM-dd z");
-    refusesFormat("no field of a time", "%Z");
-    refusesFormat("no field of a time", "%%");
-    // A java: pattern reading no field is embulk's to read: it fills in 1970-01-01 00:00.
-    validateOptions(optionWithFormat("ts", "TIMESTAMP", "java:'x'"));
-    // A STRING on a string column never uses its pattern, so %Z there is fine.
+    refusesOption("PDT", columnOptionWithTimezone("s", "STRING", "PDT"));
+    refusesOption("JST", columnOptionWithTimezone("ts", "TIMESTAMP", "JST"));
+    // A nested field's is never read, so not checked.
+    validateOptions(nested(columnOptionWithTimezone("t", "TIMESTAMP", "Asia/Tokyoo")));
+  }
+
+  // A string is not read as a TIMESTAMP or a DATETIME with a timestamp_format, as ruby reads it:
+  // the configuration that asks for it is refused, rather than the value left as it is.
+  @Test
+  public void validateTimeOptions_refusesATimestampFormatAStringWouldBeReadWith() {
+    for (String type : new String[] {"TIMESTAMP", "DATETIME"}) {
+      refusesOption(
+          "timestamp_format is not supported for a string converted to " + type,
+          optionWithFormat("ts", type, "%Y/%m/%d %H:%M:%S"));
+      refusesOption("not supported", optionWithFormat("ts", type, "java:yyyy/MM/dd HH:mm:ss"));
+      refusesOption("not supported", optionWithFormat("ts", type, "ruby:%Y/%m/%d"));
+      // Without one the value is given as it is.
+      validateOptions(columnOption("ts", type, "NULLABLE", null, null));
+    }
+    // A DATE is read with no pattern, its timestamp_format never looked at, as in ruby; a STRING
+    // on a string column never uses its pattern either.
+    validateOptions(optionWithFormat("d", "DATE", "%Y/%m/%d"));
     validateOptions(optionWithFormat("s", "STRING", "%Z"));
   }
 
-  // A timestamp_format embulk's parser can't build fails the run before anything is read: a
-  // java: pattern with an unknown letter. A plain pattern always builds, as it does in ruby.
+  // Only on a string column: a timestamp column's pattern is written with at most, and one of a
+  // column the schema doesn't have is never used.
   @Test
-  public void validateTimeOptions_timestampFormats() {
-    validateDefault("%Y-%m-%d %H:%M:%S.%6N %:z");
-    validateOptions(
-        optionWithFormat("t", "TIMESTAMP", "%Y/%m/%d %H:%M:%S"),
-        optionWithFormat("j", "TIMESTAMP", "java:yyyy/MM/dd HH:mm:ss"),
-        optionWithFormat("q", "TIMESTAMP", "%Q"),
-        optionWithFormat("x", "TIMESTAMP", "java:uuuu-MM-dd HH:mm:ss XXX 'VV'"));
-    // The E and O modifiers are passed over to the letter they modify.
-    validateOptions(optionWithFormat("t", "TIMESTAMP", "%EY-%Om-%Od %OH:%OM"));
+  public void validateTimeOptions_aTimestampFormatIsRefusedOnAStringColumnOnly() {
+    for (String type : new String[] {"TIMESTAMP", "DATETIME", "DATE", "STRING"}) {
+      Map<String, Object> option = optionWithFormat("c", type, "%Y/%m/%d %H:%M:%S");
+      validateIn(schema(Types.TIMESTAMP, "c"), option);
+      validateIn(schema(Types.BOOLEAN, "c"), option);
+      validateIn(schema(Types.STRING, "other"), option);
+    }
   }
 
-  // A value is read with an option's timestamp_format only on a string column: on a timestamp
-  // column the pattern is written with at most, so the parser's rules are not for it there.
+  // The same for a field nested in a RECORD, however deep, its type in any case as its converter
+  // takes it. A nested DATE's is not looked at.
   @Test
-  public void validateTimeOptions_aTimestampColumnsPatternOnlyHasToBuild() {
-    Map<String, Object> option = optionWithFormat("ts", "TIMESTAMP", "java:yyyy-MM-dd HH:mm:ss z");
-    validateIn(schema(Types.TIMESTAMP, "ts"), option);
-    assertThrows(ConfigException.class, () -> validateIn(schema(Types.STRING, "ts"), option));
-    // One the schema doesn't have at all is not read with either.
-    validateIn(schema(Types.STRING, "other"), option);
+  public void validateTimeOptions_refusesANestedTimestampFormat() {
+    refusesOption("not supported", nested(optionWithFormat("t", "TIMESTAMP", "%Y/%m/%d")));
+    refusesOption("not supported", nested(optionWithFormat("t", "datetime", "%Y/%m/%d")));
+    refusesOption(
+        "(column_options: r.in.t)",
+        nested(record("in", "record", optionWithFormat("t", "TIMESTAMP", "%s"))));
+    validateOptions(nested(optionWithFormat("d", "DATE", "%Y/%m/%d")));
+    validateOptions(nested(columnOption("t", "TIMESTAMP", "NULLABLE", null, null)));
   }
 
   // A column option's type is taken exactly, as the visitors take it: `record` is no RECORD, so
-  // its fields are never looked at; a nested field's type in any case, as its converter has it.
+  // its fields are never looked at; nor are the fields of an option that isn't a RECORD.
   @Test
   public void validateTimeOptions_typesAsTheConvertersTakeThem() {
-    Map<String, Object> badZone = columnOptionWithTimezone("f", "TIMESTAMP", "Asia/Tokyoo");
-    validateOptions(record("s", "record", badZone));
-    Map<String, Object> lowerType = optionWithFormat("f", "timestamp", "java:yyyy z");
-    refusesOption("Non-offset zone IDs", record("s", "RECORD", lowerType));
+    Map<String, Object> field = optionWithFormat("f", "TIMESTAMP", "%Y/%m/%d");
+    validateOptions(record("s", "record", field));
+    validateOptions(record("s", "STRING", field));
+    validateOptions(optionWithFormat("ts", "timestamp", "%Y/%m/%d"));
   }
 
-  // An option of a column the schema doesn't have, and the fields of an option that isn't a
-  // RECORD, are never looked at, as ruby makes no converter for them.
+  // An option of a column the schema doesn't have is never looked at, as ruby makes no converter
+  // for it.
   @Test
   public void validateTimeOptions_anOptionOfNoColumnOfTheSchemaIsNotChecked() {
-    Map<String, Object> badZone = columnOptionWithTimezone("f", "TIMESTAMP", "Asia/Tokyoo");
     validateOptions(columnOptionWithTimezone("gone", "TIMESTAMP", "Asia/Tokyoo"));
-    validateOptions(record("s", "STRING", badZone));
-  }
-
-  // A pattern that is neither read nor written is never looked at, as in ruby: a timestamp
-  // column's TIMESTAMP (its writer has a fixed one), a boolean column's, a string column's STRING.
-  // One a timestamp column's STRING is written with has to build.
-  @Test
-  public void validateTimeOptions_aPatternThatIsNotUsedIsNotChecked() {
-    for (String type : new String[] {"TIMESTAMP", "DATETIME", "DATE"}) {
-      Map<String, Object> option = optionWithFormat("c", type, "java:bb");
-      validateIn(schema(Types.TIMESTAMP, "c"), option);
-      validateIn(schema(Types.BOOLEAN, "c"), option);
-    }
-    Map<String, Object> string = optionWithFormat("c", "STRING", "java:bb");
-    validateIn(schema(Types.STRING, "c"), string);
-    assertThrows(ConfigException.class, () -> validateIn(schema(Types.TIMESTAMP, "c"), string));
+    validateOptions(optionWithFormat("gone", "TIMESTAMP", "%Y/%m/%d"));
   }
 
   // The error names where the value was set: the column option, a nested field by its path, or
@@ -298,10 +292,8 @@ public class TestBigqueryConfigValidator extends BigqueryConfigTestBase {
   public void validateTimeOptions_namesWhereTheRefusedValueWasSet() {
     refuses("(default_timezone)", c -> c.set("default_timezone", "Asia/Tokyoo"));
     refusesOption("(column_options: s)", columnOptionWithTimezone("s", "STRING", "Asia/Tokyoo"));
-    refusesOption(
-        "(column_options: r.t)", nested(columnOptionWithTimezone("t", "DATE", "Asia/Tokyoo")));
-    refusesFormat("(column_options: ts)", "%Z");
-    refuses("(default_timestamp_format)", () -> validateDefault("java:yyyy bb"));
+    refusesOption("(column_options: ts)", optionWithFormat("ts", "TIMESTAMP", "%Y/%m/%d"));
+    refusesOption("(column_options: r.t)", nested(optionWithFormat("t", "TIMESTAMP", "%Y/%m/%d")));
     // An option with no timezone of its own reads the default, named as such.
     Map<String, Object> noTimezone = columnOption("s", "STRING", "NULLABLE", null, null);
     refuses(
@@ -329,30 +321,18 @@ public class TestBigqueryConfigValidator extends BigqueryConfigTestBase {
   public void validateTimeOptions_aSecondOptionOfAColumnIsNotChecked() {
     Map<String, Object> first = columnOptionWithTimezone("s", "STRING", "UTC");
     Map<String, Object> second = columnOptionWithTimezone("s", "STRING", "Asia/Tokyoo");
-    validateTimeOptions(c -> withOptions(c, first, second));
-    refuses("Asia/Tokyoo", c -> withOptions(c, second, first));
+    Schema one = schema(Types.STRING, "s");
+    BigqueryConfigValidator.validateTimeOptions(taskWith(c -> withOptions(c, first, second)), one);
+    PluginTask reversed = taskWith(c -> withOptions(c, second, first));
+    refuses("Asia/Tokyoo", () -> BigqueryConfigValidator.validateTimeOptions(reversed, one));
   }
 
-  // One nothing is written with is never looked at.
+  // A pattern that is written with is not checked here: one embulk can't build fails on the
+  // first value.
   @Test
-  public void validateTimeOptions_anUnusedDefaultTimestampFormatIsNotChecked() {
+  public void validateTimeOptions_aPatternThatIsWrittenWithIsNotChecked() {
     validateTimeOptions(c -> c.set("default_timestamp_format", "java:yyyy-MM-dd VV bb"));
-  }
-
-  // A pattern that only ever formats (default_timestamp_format, a STRING on a timestamp column)
-  // has to build, and has no java: zone letter that isn't an offset (V, z): the writer writes
-  // from a fixed offset, which embulk's formatter can't name, so such a pattern fails every
-  // value. The rules of reading are not for it (it may read nothing).
-  @Test
-  public void validateTimeOptions_aFormattingOnlyPatternOnlyHasToBuild() {
-    validateDefault("java:uuuu-MM-dd XXX");
-    validateDefault("%Z");
-    refuses("Non-offset zone IDs", () -> validateDefault("java:uuuu-MM-dd HH:mm:ss VV"));
-    refuses("Non-offset zone IDs", () -> validateDefault("java:uuuu-MM-dd z"));
-    // A string column's STRING is never used, so not even looked at.
-    validateOptions(optionWithFormat("s", "STRING", "java:uuuu-MM-dd z"));
-    // A DATE's is never looked at, so not even built.
-    validateOptions(optionWithFormat("d", "DATE", "java:bb"));
+    validateIn(schema(Types.TIMESTAMP, "c"), optionWithFormat("c", "STRING", "java:bb"));
   }
 
   // The input columns the options above name, all strings: the ones a timestamp_format reads.
@@ -387,14 +367,6 @@ public class TestBigqueryConfigValidator extends BigqueryConfigTestBase {
     return config.set("column_options", Arrays.asList(options));
   }
 
-  // default_timestamp_format checked where it is written with: a timestamp column going out as
-  // STRING with no timestamp_format of its own.
-  private void validateDefault(String format) {
-    Map<String, Object> plain = columnOption("w", "STRING", "NULLABLE", null, null);
-    PluginTask task = taskWith(c -> withOptions(c.set("default_timestamp_format", format), plain));
-    BigqueryConfigValidator.validateTimeOptions(task, schema(Types.TIMESTAMP, "w"));
-  }
-
   // The check fails with a ConfigException naming `message`.
   private static void refuses(String message, ThrowingRunnable check) {
     ConfigException e = assertThrows(message, ConfigException.class, check);
@@ -407,11 +379,6 @@ public class TestBigqueryConfigValidator extends BigqueryConfigTestBase {
 
   private void refusesOption(String message, Map<String, Object> option) {
     refuses(message, () -> validateOptions(option));
-  }
-
-  // A TIMESTAMP option's timestamp_format on a string column, which reads with it.
-  private void refusesFormat(String message, String format) {
-    refusesOption(message, optionWithFormat("ts", "TIMESTAMP", format));
   }
 
   private static Map<String, Object> optionWithFormat(String name, String type, String format) {

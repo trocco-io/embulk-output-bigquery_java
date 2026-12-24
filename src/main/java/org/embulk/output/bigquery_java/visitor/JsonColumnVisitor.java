@@ -171,7 +171,7 @@ public class JsonColumnVisitor implements BigqueryColumnVisitor {
         node.set(
             column.getName(),
             BigqueryRecordConverter.convertRecordValue(
-                parsed, columnOption.get().getFields().get(), this.timeParserFactory));
+                parsed, columnOption.get().getFields().get()));
       } else if (columnOption.isPresent()
           && columnOption.get().getType().isPresent()
           && columnOption.get().getType().get().equals("JSON")) {

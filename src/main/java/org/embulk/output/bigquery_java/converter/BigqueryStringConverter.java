@@ -9,7 +9,6 @@ import org.embulk.output.bigquery_java.config.BigqueryColumnOption;
 import org.embulk.output.bigquery_java.config.BigqueryColumnOptionType;
 import org.embulk.output.bigquery_java.converter.time.RubyCompatibleTimeParser;
 import org.embulk.output.bigquery_java.converter.time.RubyCompatibleTimeParserFactory;
-import org.embulk.output.bigquery_java.converter.time.TimeOptionException;
 import org.embulk.output.bigquery_java.exception.BigqueryNotSupportedTypeException;
 import org.embulk.output.bigquery_java.exception.BigqueryTypeCastException;
 
@@ -59,23 +58,23 @@ public class BigqueryStringConverter {
         break;
       case TIMESTAMP:
       case DATETIME:
-      case DATE:
-        {
-          // Read as ruby does (see RubyCompatibleTimeParser): the wall clock as written, with
-          // an offset in the input swapped for `timezone` rather than applied.
-          if (src == null) {
-            node.putNull(name);
-            break;
-          }
-          String converted =
-              convertTime(
-                  src,
-                  bigqueryColumnOptionType,
-                  timeParserFactory.parserFor(columnOption, bigqueryColumnOptionType));
-          // Null: no timestamp_format, and users must care of BQ format by themselves.
-          node.put(name, converted == null ? src : converted);
-          break;
+        // Users must care of BQ format by themselves: the value as it is. With a timestamp_format
+        // ruby reads it (Time.strptime); here the transaction refuses that configuration
+        // (BigqueryConfigValidator), so none gets here.
+        if (src == null) {
+          node.putNull(name);
+        } else {
+          node.put(name, src);
         }
+        break;
+      case DATE:
+        // Read as ruby does, with Time.parse (see RubyCompatibleTimeParser).
+        if (src == null) {
+          node.putNull(name);
+        } else {
+          node.put(name, convertDate(src, timeParserFactory.dateParser()));
+        }
+        break;
       case RECORD:
         if (src == null) {
           node.putNull(name);
@@ -85,13 +84,9 @@ public class BigqueryStringConverter {
             if (columnOption != null && columnOption.getFields().isPresent()) {
               parsed =
                   BigqueryRecordConverter.convertRecordValue(
-                      parsed, columnOption.getFields().get(), timeParserFactory);
+                      parsed, columnOption.getFields().get());
             }
             node.set(name, parsed);
-          } catch (TimeOptionException e) {
-            // A nested field's parser that can't be built (its timezone or pattern): the
-            // configuration error it is, not a value's, as convertTime() promises.
-            throw e;
           } catch (Exception e) {
             throw new BigqueryTypeCastException(
                 String.format("%s cannot be converted to RECORD: %s", src, e.getMessage()));
@@ -108,21 +103,14 @@ public class BigqueryStringConverter {
     }
   }
 
-  // The reading of a string as `type`, TIMESTAMP, DATETIME or DATE, with the option's parser (its
-  // timestamp_format and timezone, RubyCompatibleTimeParserFactory.parserFor()): ruby's
-  // string_converter,
-  // which a field nested in a RECORD goes through too (BigqueryRecordConverter). Null when the
-  // value is to be left as it is, a TIMESTAMP or DATETIME with no timestamp_format to read it
-  // with. A value the pattern doesn't read is a BigqueryTypeCastException (ruby:
-  // with_typecast_error); anything else is about the pattern or the timezone, and goes up as
-  // the configuration error it is.
-  static String convertTime(
-      String src, BigqueryColumnOptionType type, RubyCompatibleTimeParser parser) {
+  // The reading of a string as a DATE: ruby's string_converter. A value Time.parse doesn't read
+  // is a BigqueryTypeCastException (ruby: with_typecast_error).
+  static String convertDate(String src, RubyCompatibleTimeParser parser) {
     try {
-      return parser.convert(src, type);
+      return parser.convertDate(src);
     } catch (DateTimeParseException e) {
       throw new BigqueryTypeCastException(
-          String.format("%s cannot be converted to %s: %s", src, type, e.getMessage()));
+          String.format("%s cannot be converted to DATE: %s", src, e.getMessage()));
     }
   }
 }
