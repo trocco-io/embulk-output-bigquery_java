@@ -19,10 +19,9 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import org.embulk.util.rubytime.RubyDateTimeFormatter;
 import org.junit.Test;
 
-// The port of Time.parse and Time.strptime against the ruby plugin's own runtime: every case of
+// The port of Time.parse against the ruby plugin's own runtime: every case of
 // ruby_time/expected.tsv, with the value JRuby 9.1 gives it (generated there by
 // ruby_time/generate.rb, see it for how). The current time and the local zone are the generator's.
 public class TestRubyTimePort {
@@ -39,26 +38,10 @@ public class TestRubyTimePort {
   private static final Map<String, String> KNOWN_DIFFERENCES = new HashMap<>();
 
   static {
-    // JRuby's Time.at(Rational) goes through a float, which makes .123999 of 123 milliseconds;
-    // the milliseconds are kept as they are here.
-    KNOWN_DIFFERENCES.put("strptime\t1588374000123\t%Q", "2020-05-02 08:00:00.123000 +09:00");
-    KNOWN_DIFFERENCES.put("strptime\t1588374000123 5\t%Q %N", "2020-05-02 08:00:00.623000 +09:00");
-    KNOWN_DIFFERENCES.put(
-        "strptime\t1588374000123 250\t%Q %L", "2020-05-02 08:00:00.373000 +09:00");
     // JRuby's Time adds a millisecond to a time before 1970 that has digits below the
     // millisecond; the time is kept as written here.
     KNOWN_DIFFERENCES.put(
         "parse\t1969-12-31 23:59:59.999999\t", "1969-12-31 23:59:59.999999 +09:00");
-    KNOWN_DIFFERENCES.put(
-        "strptime\t1962-01-01 00:00:00.043476\t%Y-%m-%d %H:%M:%S.%N",
-        "1962-01-01 00:00:00.043476 +09:00");
-    // Embulk's port of Date._strptime (RubyDateTimeFormatter) is not JRuby's own in two places:
-    // how many digits a directive of no fixed width takes next to a composite one, and whether a
-    // letter or a digit may follow %p.
-    KNOWN_DIFFERENCES.put("strptime\t01May202010:30:15\t%d%b%Y%T", "ERR");
-    KNOWN_DIFFERENCES.put(
-        "strptime\t2020-05-01 PM03:04:05\t%Y-%m-%d %p%I:%M:%S",
-        "2020-05-01 15:04:05.000000 +09:00");
   }
 
   @Test
@@ -80,14 +63,8 @@ public class TestRubyTimePort {
             KNOWN_DIFFERENCES.getOrDefault(kind + "\t" + text + "\t" + format, fields[3]);
         String actual;
         try {
-          OffsetDateTime t =
-              kind.equals("parse")
-                  ? RubyTime.parse(text, NOW, LOCAL)
-                  : RubyTime.strptime(
-                      text,
-                      RubyDateTimeFormatter.ofPattern(format.replaceFirst("^ruby:", "")),
-                      NOW,
-                      LOCAL);
+          assertEquals("parse", kind);
+          OffsetDateTime t = RubyTime.parse(text, NOW, LOCAL);
           actual = t.format(FORMAT);
         } catch (DateTimeParseException e) {
           actual = "ERR";

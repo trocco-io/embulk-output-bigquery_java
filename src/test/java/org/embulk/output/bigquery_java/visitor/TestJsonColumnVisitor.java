@@ -2,15 +2,12 @@ package org.embulk.output.bigquery_java.visitor;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
-import static org.junit.Assert.assertThrows;
-import static org.junit.Assert.assertTrue;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -20,7 +17,6 @@ import org.embulk.config.ConfigSource;
 import org.embulk.output.bigquery_java.config.BigqueryColumnOption;
 import org.embulk.output.bigquery_java.config.PluginTask;
 import org.embulk.output.bigquery_java.converter.time.RubyCompatibleTimeParserFactory;
-import org.embulk.output.bigquery_java.exception.BigqueryTypeCastException;
 import org.embulk.spi.Column;
 import org.embulk.spi.PageReader;
 import org.embulk.spi.Schema;
@@ -139,27 +135,6 @@ public class TestJsonColumnVisitor {
         Collections.singletonMap("msg", "hello"),
         visitColumn(jsonObject, JsonColumnVisitor::jsonColumn, x -> x.set("type", "JSON")));
     assertNull(visitColumn(null, JsonColumnVisitor::jsonColumn, x -> x.set("type", "JSON")));
-  }
-
-  // A nested field's value that can't be read fails the record as the type-cast error it is, as
-  // ruby's json_converter lets a field converter's TypeCastError through.
-  @Test
-  public void testJsonColumnRecordTellsANestedValueThatCannotBeReadAsATypeCastError() {
-    Value[] keyAndValue = {
-      new ImmutableStringValueImpl("d"), new ImmutableStringValueImpl("not a date")
-    };
-    ImmutableMapValueImpl record = new ImmutableMapValueImpl(keyAndValue);
-    Function<ConfigSource, ConfigSource> recordOfADate =
-        x -> x.set("type", "RECORD").set("fields", Arrays.asList(field("d", "DATE")));
-    BigqueryTypeCastException e =
-        assertThrows(
-            BigqueryTypeCastException.class,
-            () -> visitColumn(record, JsonColumnVisitor::jsonColumn, recordOfADate));
-    assertTrue(e.getMessage(), e.getMessage().startsWith("not a date cannot be converted to DATE"));
-  }
-
-  private static ConfigSource field(String name, String type) {
-    return CONFIG_MAPPER_FACTORY.newConfigSource().set("name", name).set("type", type);
   }
 
   private Object visitColumn(Object value, BiConsumer<JsonColumnVisitor, Column> visit)

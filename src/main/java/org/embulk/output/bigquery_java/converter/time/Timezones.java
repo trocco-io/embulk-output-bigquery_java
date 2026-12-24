@@ -4,26 +4,22 @@ import java.time.DateTimeException;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.HashMap;
-import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Pattern;
-import org.embulk.util.timestamp.LegacyDateTimeZones;
 
-// A `timezone` of the task (default_timezone, a column option's, a nested field's) as ruby's
-// TimeWithZone.zone_offset takes it: an offset as [+-]hh, [+-]hhmm or [+-]hh:mm, a region name
-// with a slash in it (TZInfo), or one of Time::ZoneOffset's abbreviations, in that case. The one
-// place the rule lives, so that the transaction's check (BigqueryConfigValidator) and the
-// reading of values agree on what a timezone is. Ruby's rules first, so that PDT is -07:00 as
-// ruby has it, not the -08:00 of embulk's own zone table; then, for a name ruby refuses (JST),
-// embulk's table, which this plugin always took: a difference from ruby on purpose, so that a
-// configuration that ran keeps running.
+// A `timezone` of the task (default_timezone, a column option's): an offset as [+-]hh, [+-]hhmm
+// or [+-]hh:mm, a region name with a slash in it, or UTC. The one place the rule lives, so that
+// the transaction's check (BigqueryConfigValidator) and the writing of values agree on what a
+// timezone is. Ruby's TimeWithZone.zone_offset takes Time::ZoneOffset's abbreviations too (PDT);
+// here any abbreviation but UTC is refused, in the transaction.
 public final class Timezones {
   private Timezones() {}
 
   private static final Pattern NUMERIC = Pattern.compile("[+-]\\d\\d(:?\\d\\d)?");
   private static final Pattern NAME = Pattern.compile("[^/]+/[^/]+(/[^/]+)?");
 
-  // Time::ZoneOffset: UTC, ISO 8601's Z, RFC 822's names, and the military zones (no J).
+  // Time::ZoneOffset: UTC, ISO 8601's Z, RFC 822's names, and the military zones (no J). What a
+  // zone written in a value is looked up in (RubyTime), not a `timezone`.
   private static final Map<String, Integer> ZONE_OFFSET = new HashMap<>();
 
   static {
@@ -61,8 +57,8 @@ public final class Timezones {
     return ZONE_OFFSET.get(zone);
   }
 
-  // A timezone neither rule takes is a TimeOptionException, told as ruby tells it; the validator
-  // raises it as the ConfigException it is, before any value is read.
+  // A timezone that is none of the three is a TimeOptionException; the validator raises it as the
+  // ConfigException it is, before any value is read.
   public static ZoneId zoneId(String timezone) {
     try {
       ZoneOffset offset = numericOffset(timezone);
@@ -81,30 +77,19 @@ public final class Timezones {
         throw invalid(timezone, e);
       }
     }
-    // In upper case: ruby's gem refuses `pdt`, which would fall to embulk's table below (where
-    // PDT is its -08:00 alias and pdt the -07:00 of ruby's zone tab underneath); looked up here
-    // in upper case, PDT and pdt are both ruby's -07:00: one name, one offset. A single letter
-    // (`m`) is a military zone here as it is in embulk's table, with the same offset either way.
-    Integer hours = ZONE_OFFSET.get(timezone.toUpperCase(Locale.ROOT));
-    if (hours != null) {
-      return ZoneOffset.ofHours(hours);
+    // The default of default_timezone, and the one name without a slash that is taken.
+    if (timezone.equals("UTC")) {
+      return ZoneOffset.UTC;
     }
-    // Not what ruby takes: what embulk's own table makes of it, if anything (JST, jst, utc, +9).
-    // The table throws on an empty name instead of returning null; the same error either way.
-    ZoneId known;
-    try {
-      known = LegacyDateTimeZones.toZoneId(timezone);
-    } catch (RuntimeException e) {
-      throw invalid(timezone, e);
-    }
-    if (known == null) {
-      throw invalid(timezone, null);
-    }
-    return known;
+    throw invalid(timezone, null);
   }
 
   private static TimeOptionException invalid(String timezone, Throwable cause) {
     return new TimeOptionException(
-        String.format("timezone format is invalid: %s", timezone), cause);
+        String.format(
+            "timezone format is invalid: %s: an offset (+09:00), a region name (Asia/Tokyo) or UTC"
+                + " is taken",
+            timezone),
+        cause);
   }
 }

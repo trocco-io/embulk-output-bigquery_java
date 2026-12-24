@@ -7,23 +7,15 @@ import java.time.OffsetDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.ZonedDateTime;
-import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
-import java.time.temporal.ChronoField;
-import java.time.temporal.TemporalAccessor;
 import java.util.Locale;
 import java.util.TimeZone;
 import java.util.regex.Pattern;
-import org.embulk.util.rubytime.RubyChronoFields;
-import org.embulk.util.rubytime.RubyDateTimeFormatter;
-import org.embulk.util.rubytime.RubyTemporalQueries;
 
-// Ruby's Time.parse and Time.strptime, as the ruby plugin's runtime has them: a port of
-// lib/ruby/stdlib/time.rb of JRuby 9.1.15.0 (Ruby 2.3; its 2-clause BSD notice is
-// LICENSE-ruby.txt at the root of this repository): make_time, zone_offset, apply_offset and
-// force_zone!, with what
-// Time.utc and Time.local make of their fields. Date._parse is RubyDateParse; Date._strptime is
-// embulk's own port of it (RubyDateTimeFormatter.parseUnresolved).
+// Ruby's Time.parse, as the ruby plugin's runtime has it: a port of lib/ruby/stdlib/time.rb of
+// JRuby 9.1.15.0 (Ruby 2.3; its 2-clause BSD notice is LICENSE-ruby.txt at the root of this
+// repository): make_time, zone_offset, apply_offset and force_zone!, with what Time.utc and
+// Time.local make of their fields. Date._parse is RubyDateParse.
 //
 // The "current time" every fill-in comes from is `now`, and "local time" is `local`: the clock
 // as the value is read (ruby: Time.now) and the JVM's zone.
@@ -35,57 +27,6 @@ final class RubyTime {
     RubyDateParse.Bag d = RubyDateParse.parse(date, true);
     return makeTime(
         date, d.year, d.mon, d.mday, d.hour, d.min, d.sec, d.secFraction, d.zone, now, local);
-  }
-
-  // Time.strptime(date, format, now), with Date._strptime read by embulk's port of it.
-  static OffsetDateTime strptime(
-      String date, RubyDateTimeFormatter format, Instant now, ZoneId local) {
-    TemporalAccessor d = format.parseUnresolved(date);
-    String zone = d.query(RubyTemporalQueries.zone());
-    if (d.isSupported(ChronoField.INSTANT_SECONDS)) {
-      // %s, %Q: Time.at(seconds, usec), in local time, or forced into the zone read. The seconds
-      // of a %Q carry its milliseconds, and usec is a fraction read beside either (%N, %L),
-      // taken off for a time before 1970.
-      long seconds = d.getLong(ChronoField.INSTANT_SECONDS);
-      long nanos =
-          d.isSupported(ChronoField.NANO_OF_SECOND) ? d.getLong(ChronoField.NANO_OF_SECOND) : 0;
-      if (seconds < 0) {
-        nanos = -nanos;
-      }
-      if (d.isSupported(RubyChronoFields.INSTANT_MILLIS)) {
-        nanos += Math.floorMod(d.getLong(RubyChronoFields.INSTANT_MILLIS), 1000L) * 1000000L;
-      }
-      Instant t = Instant.ofEpochSecond(seconds, nanos);
-      if (zone != null) {
-        ZoneOffset off = zoneOffset(zone, now.atZone(local).getYear(), local);
-        return t.atOffset(forceZone(t, zone, off, local));
-      }
-      return t.atZone(local).toOffsetDateTime();
-    }
-    Long year = d.isSupported(ChronoField.YEAR) ? d.getLong(ChronoField.YEAR) : null;
-    Integer mon = field(d, ChronoField.MONTH_OF_YEAR);
-    Integer mday = field(d, ChronoField.DAY_OF_MONTH);
-    Integer hour = field(d, ChronoField.HOUR_OF_DAY);
-    if (hour != null && hour == 0) {
-      // Date._strptime hands an hour of 24 on as it is; embulk's port turns it into 0 with a day
-      // in excess.
-      java.time.Period excess = d.query(DateTimeFormatter.parsedExcessDays());
-      if (excess != null && excess.getDays() == 1) {
-        hour = 24;
-      }
-    }
-    Integer min = field(d, ChronoField.MINUTE_OF_HOUR);
-    Integer sec = field(d, ChronoField.SECOND_OF_MINUTE);
-    if (sec != null && Boolean.TRUE.equals(d.query(DateTimeFormatter.parsedLeapSecond()))) {
-      sec = 60;
-    }
-    Long fraction =
-        d.isSupported(ChronoField.NANO_OF_SECOND) ? d.getLong(ChronoField.NANO_OF_SECOND) : null;
-    return makeTime(date, year, mon, mday, hour, min, sec, fraction, zone, now, local);
-  }
-
-  private static Integer field(TemporalAccessor d, ChronoField f) {
-    return d.isSupported(f) ? d.get(f) : null;
   }
 
   // make_time(date, year, mon, day, hour, min, sec, sec_fraction, zone, now)

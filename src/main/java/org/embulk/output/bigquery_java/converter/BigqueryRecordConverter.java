@@ -6,26 +6,20 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.util.List;
 import java.util.Locale;
 import org.embulk.output.bigquery_java.BigqueryUtil;
-import org.embulk.output.bigquery_java.config.BigqueryColumnOptionType;
 import org.embulk.output.bigquery_java.config.BigqueryFieldOption;
-import org.embulk.output.bigquery_java.converter.time.RubyCompatibleTimeParser;
-import org.embulk.output.bigquery_java.converter.time.RubyCompatibleTimeParserFactory;
 import org.embulk.output.bigquery_java.exception.BigqueryNotSupportedTypeException;
 import org.embulk.output.bigquery_java.exception.BigqueryTypeCastException;
 
 public class BigqueryRecordConverter {
 
-  public static JsonNode convertRecordValue(
-      JsonNode data,
-      List<BigqueryFieldOption> fields,
-      RubyCompatibleTimeParserFactory timeParserFactory) {
+  public static JsonNode convertRecordValue(JsonNode data, List<BigqueryFieldOption> fields) {
     if (data == null || data.isNull()) {
       return data;
     }
     if (data.isArray()) {
       ArrayNode arrayNode = BigqueryUtil.getObjectMapper().createArrayNode();
       for (JsonNode element : data) {
-        arrayNode.add(convertRecordValue(element, fields, timeParserFactory));
+        arrayNode.add(convertRecordValue(element, fields));
       }
       return arrayNode;
     }
@@ -47,47 +41,25 @@ public class BigqueryRecordConverter {
         result.set(
             fieldName,
             field.getFields().isPresent()
-                ? convertRecordValue(value, field.getFields().get(), timeParserFactory)
+                ? convertRecordValue(value, field.getFields().get())
                 : value);
         continue;
       }
-      // The parser a time field is read with, looked up once for the field, not once for each
-      // element of a REPEATED one; null for a field of any other type.
-      BigqueryColumnOptionType timeType = timeTypeOf(type);
-      RubyCompatibleTimeParser parser =
-          timeType == null ? null : timeParserFactory.parserFor(field, timeType);
       if (field.getMode().equalsIgnoreCase("REPEATED") && value.isArray()) {
         ArrayNode convertedArray = BigqueryUtil.getObjectMapper().createArrayNode();
         for (JsonNode element : value) {
-          convertedArray.add(convertFieldValue(element, type, timeType, parser));
+          convertedArray.add(convertFieldValue(element, type));
         }
         result.set(fieldName, convertedArray);
       } else {
-        result.set(fieldName, convertFieldValue(value, type, timeType, parser));
+        result.set(fieldName, convertFieldValue(value, type));
       }
     }
     return result;
   }
 
-  // The type of a time field, or null for any other.
-  private static BigqueryColumnOptionType timeTypeOf(String type) {
-    switch (type) {
-      case "TIMESTAMP":
-      case "DATETIME":
-      case "DATE":
-        return BigqueryColumnOptionType.valueOf(type);
-      default:
-        return null;
-    }
-  }
-
-  // A field's value other than a RECORD's: `type` upper-cased, and for a time field its
-  // `timeType` and `parser` (null for any other).
-  private static JsonNode convertFieldValue(
-      JsonNode value,
-      String type,
-      BigqueryColumnOptionType timeType,
-      RubyCompatibleTimeParser parser) {
+  // A field's value other than a RECORD's: `type` upper-cased.
+  private static JsonNode convertFieldValue(JsonNode value, String type) {
     if (value == null || value.isNull()) {
       return value;
     }
@@ -97,33 +69,20 @@ public class BigqueryRecordConverter {
       case "JSON":
       case "NUMERIC":
         return value;
+      case "TIMESTAMP":
+      case "DATETIME":
+      case "DATE":
+        // Left as it is: users must care of BQ format by themselves. Ruby reads a nested time
+        // field as it reads a string column; here a nested `timestamp_format` on a TIMESTAMP or
+        // a DATETIME, which asks for that, is refused by the transaction
+        // (BigqueryConfigValidator).
+        return value;
       case "BOOLEAN":
         return convertToBoolean(value);
       case "INTEGER":
         return convertToInteger(value);
       case "FLOAT":
         return convertToFloat(value);
-      case "TIMESTAMP":
-      case "DATETIME":
-      case "DATE":
-        // Only where the value is read at all, see RubyCompatibleTimeParser#reads(): a TIMESTAMP
-        // or DATETIME with no timestamp_format is left as it is, a number included (ruby: `val`).
-        if (!parser.reads(timeType)) {
-          return value;
-        }
-        // A string only, as ruby's Time.parse and Time.strptime take: a number, a boolean or an
-        // object is a TypeError there, i.e. a type-cast error (asText() would read a number as
-        // its digits, and an object as "").
-        if (!value.isTextual()) {
-          throw new BigqueryTypeCastException(
-              String.format("%s cannot be converted to %s", value, type));
-        }
-        // The same reading as a string column's: ruby converts a nested field with the same
-        // string_converter. A value the pattern doesn't read is a BigqueryTypeCastException, as
-        // for the other nested types (ruby: with_typecast_error in the field's converter, which
-        // the RECORD's own one then reports for the whole record).
-        String converted = BigqueryStringConverter.convertTime(value.asText(), timeType, parser);
-        return BigqueryUtil.getObjectMapper().getNodeFactory().textNode(converted);
       default:
         throw new BigqueryNotSupportedTypeException(
             String.format("Unsupported field type: %s", type));

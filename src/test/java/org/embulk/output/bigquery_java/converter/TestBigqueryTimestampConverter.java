@@ -319,7 +319,7 @@ public class TestBigqueryTimestampConverter {
 
   // The `timezone` is the offset it gives the run (ruby: localtime(zone_offset)), not the zone's
   // rules at the value's time: a January instant written in a run started in May gets New York's
-  // summer offset, -04:00. And ruby's own table for the name: PDT is -07:00.
+  // summer offset, -04:00.
   @Test
   public void testConvertTimestampToDatetime_usesTheRunsOffsetOfTheTimezone() {
     ObjectNode node = BigqueryUtil.getObjectMapper().createObjectNode();
@@ -333,11 +333,6 @@ public class TestBigqueryTimestampConverter {
 
     convert(node, january, DATETIME, columnOption);
     assertEquals("2020-01-15 08:00:00.000000", node.get("key").asText());
-
-    configSource.set("timezone", "PDT");
-    columnOption = CONFIG_MAPPER.map(configSource, BigqueryColumnOption.class);
-    convert(node, january, DATETIME, columnOption);
-    assertEquals("2020-01-15 05:00:00.000000", node.get("key").asText());
   }
 
   // BigqueryTimestampConverter.convertAndSet(node, "key", ...), with the parsers of a UTC run.
