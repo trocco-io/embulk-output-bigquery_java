@@ -621,14 +621,20 @@ public final class BigqueryMockWebServerTestUtil {
     return new MockResponse().setResponseCode(308);
   }
 
-  // Simulates a connection reset while a chunk is being PUT. The client sees an IOException,
-  // which the library treats as retryable: it re-sends the same chunk on the same session up to
+  // Simulates a connection lost after a chunk was PUT, before its response: the server reads the
+  // whole request and closes the socket without answering. The client sees an IOException, which
+  // the library treats as retryable: it re-sends the same chunk on the same session up to
   // `retries` more times (the next enqueued responses answer those PUTs). Other policies don't
   // behave like a network failure: DISCONNECT_AT_START and DISCONNECT_DURING_RESPONSE_BODY
   // surface as an unparseable (empty) response that is not retried, and NO_RESPONSE blocks until
   // the read timeout (read_timeout_sec: 1 in test_host.yml).
-  public static MockResponse disconnectDuringUploadResponse() {
-    return new MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_DURING_REQUEST_BODY);
+  // Not DISCONNECT_DURING_REQUEST_BODY: MockWebServer reads the policy with peek() before the
+  // body, but takes the response off the queue only in dispatch(), after closing the socket. A
+  // retry that comes in between peeks the same policy and is cut off too, which made the tests
+  // flaky. DISCONNECT_AFTER_REQUEST acts in dispatch(), and the client can only retry once the
+  // socket is closed, by which time the response is gone from the queue.
+  public static MockResponse disconnectAfterUploadResponse() {
+    return new MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST);
   }
 
   // Never answers the request: the client gives up after its read timeout (read_timeout_sec: 1

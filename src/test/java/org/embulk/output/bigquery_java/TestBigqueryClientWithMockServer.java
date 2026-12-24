@@ -20,7 +20,7 @@ import static org.embulk.output.bigquery_java.util.BigqueryMockWebServerTestUtil
 import static org.embulk.output.bigquery_java.util.BigqueryMockWebServerTestUtil.createQueryJobResponse;
 import static org.embulk.output.bigquery_java.util.BigqueryMockWebServerTestUtil.datasetResponse;
 import static org.embulk.output.bigquery_java.util.BigqueryMockWebServerTestUtil.datasetResponseWithLocation;
-import static org.embulk.output.bigquery_java.util.BigqueryMockWebServerTestUtil.disconnectDuringUploadResponse;
+import static org.embulk.output.bigquery_java.util.BigqueryMockWebServerTestUtil.disconnectAfterUploadResponse;
 import static org.embulk.output.bigquery_java.util.BigqueryMockWebServerTestUtil.errorResponse;
 import static org.embulk.output.bigquery_java.util.BigqueryMockWebServerTestUtil.firstSchemaField;
 import static org.embulk.output.bigquery_java.util.BigqueryMockWebServerTestUtil.jobIdOf;
@@ -580,11 +580,11 @@ public class TestBigqueryClientWithMockServer {
   }
 
   // The library itself retries a chunk PUT that fails with a network error (here a connection
-  // reset while sending): the same chunk is re-sent on the same upload session, up to `retries`
-  // more times (test_host.yml: 1), and load() never notices.
+  // lost before the response came back): the same chunk is re-sent on the same upload session, up
+  // to `retries` more times (test_host.yml: 1), and load() never notices.
   @Test
-  public void testLoadResendsChunkOnConnectionReset() throws Exception {
-    Path loadFile = newLoadFile("load-reset-test.json");
+  public void testLoadResendsChunkWhenItsResponseIsLost() throws Exception {
+    Path loadFile = newLoadFile("load-response-lost-test.json");
     long size = Files.size(loadFile);
 
     try (RequestCursor requests =
@@ -596,12 +596,12 @@ public class TestBigqueryClientWithMockServer {
               assertNotNull(stats);
             },
             startResumableUploadResponse(),
-            disconnectDuringUploadResponse(),
+            disconnectAfterUploadResponse(),
             uploadLoadFileResponse("testjob"),
             waitForLoadJobResponse("testjob", null))) {
       assertStartResumableUpload(requests.next());
-      assertUploadChunk(requests.next(), 0, size - 1, size); // reset while sending
-      assertUploadLoadFile(requests.next()); // the library's retry, same session
+      assertUploadChunkInFull(requests.next(), 0, size - 1, size); // its response is lost
+      assertUploadChunkInFull(requests.next(), 0, size - 1, size); // the library's retry
       assertGetJobStatus(requests.next(), "testjob");
     }
   }
@@ -981,7 +981,7 @@ public class TestBigqueryClientWithMockServer {
               assertNotNull(stats);
             },
             startResumableUploadResponse(),
-            disconnectDuringUploadResponse(), // the response that created the job is lost
+            disconnectAfterUploadResponse(), // the response that created the job is lost
             // Deliberately not BigQuery's "Already Exists: Job ..." wording: the status code and
             // the jobs.get below decide, not the error text.
             errorResponse(409, "boom", "duplicate"),
@@ -990,8 +990,8 @@ public class TestBigqueryClientWithMockServer {
             waitForLoadJobResponse("testjob", null))) {
       RecordedRequest open = requests.next();
       assertStartResumableUpload(open);
-      assertUploadChunk(requests.next(), 0, size - 1, size); // disconnected while sending
-      assertUploadLoadFile(requests.next()); // the library's retry, refused with 409
+      assertUploadChunkInFull(requests.next(), 0, size - 1, size); // its response is lost
+      assertUploadChunkInFull(requests.next(), 0, size - 1, size); // the retry, refused with 409
       assertGetDataset(requests.next());
       assertGetJob(requests.next(), jobIdOf(open), "asia-northeast1");
       assertGetJobStatus(requests.next(), "testjob");
