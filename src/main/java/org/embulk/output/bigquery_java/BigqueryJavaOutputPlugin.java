@@ -66,46 +66,49 @@ public class BigqueryJavaOutputPlugin implements OutputPlugin {
       logger.info("embulk-output-bigquery: finish to create intermediate files");
 
       paths = BigqueryUtil.getIntermediateFiles(this.writers.values());
-      if (paths.isEmpty()) {
-        logger.info("embulk-output-bigquery: Nothing for transfer");
-        client.createTableIfNotExist(task.getTable());
-        return CONFIG_MAPPER_FACTORY.newConfigDiff();
-      }
-
-      logger.debug(
-          "embulk-output-bigquery: LOAD IN PARALLEL {}",
-          paths.stream().map(Path::toString).collect(Collectors.joining("\n")));
-
-      // transfer data to BQ from files
-      ExecutorService executor = Executors.newFixedThreadPool(paths.size());
-      List<Future<JobStatistics>> jobStatisticFutures = new ArrayList<>();
       List<JobStatistics.LoadStatistics> statistics = new ArrayList<>();
+      if (paths.isEmpty()) {
+        // As ruby: nothing is loaded, and the run goes on as usual with no load statistics. The
+        // report then says 0 rows, the (empty) temp table is still copied or merged into the
+        // destination, so replace truncates it as ruby does, and updateTableIfNeed() still runs.
+        // The destination is there in every mode: autoCreate() has made sure of it, as ruby's
+        // auto_create does.
+        logger.info("embulk-output-bigquery: Nothing for transfer");
+      } else {
+        logger.debug(
+            "embulk-output-bigquery: LOAD IN PARALLEL {}",
+            paths.stream().map(Path::toString).collect(Collectors.joining("\n")));
 
-      try {
-        for (Path path : paths) {
-          Future<JobStatistics> jobStatisticsFuture =
-              executor.submit(new BigqueryJobRunner(task, schema, path));
-          jobStatisticFutures.add(jobStatisticsFuture);
-        }
+        // transfer data to BQ from files
+        ExecutorService executor = Executors.newFixedThreadPool(paths.size());
+        List<Future<JobStatistics>> jobStatisticFutures = new ArrayList<>();
 
-        for (Future<JobStatistics> jobStatisticFuture : jobStatisticFutures) {
-          JobStatistics.LoadStatistics loadStatistics;
-          try {
-            loadStatistics = (JobStatistics.LoadStatistics) jobStatisticFuture.get();
-          } catch (Exception e) {
-            throw new RuntimeException(e);
+        try {
+          for (Path path : paths) {
+            Future<JobStatistics> jobStatisticsFuture =
+                executor.submit(new BigqueryJobRunner(task, schema, path));
+            jobStatisticFutures.add(jobStatisticsFuture);
           }
-          // Null is a load skipped for a missing file (see BigqueryClient#load()): no rows to
-          // report, as ruby counts its nil response as 0.
-          if (loadStatistics != null) {
-            statistics.add(loadStatistics);
+
+          for (Future<JobStatistics> jobStatisticFuture : jobStatisticFutures) {
+            JobStatistics.LoadStatistics loadStatistics;
+            try {
+              loadStatistics = (JobStatistics.LoadStatistics) jobStatisticFuture.get();
+            } catch (Exception e) {
+              throw new RuntimeException(e);
+            }
+            // Null is a load skipped for a missing file (see BigqueryClient#load()): no rows to
+            // report, as ruby counts its nil response as 0.
+            if (loadStatistics != null) {
+              statistics.add(loadStatistics);
+            }
           }
+        } finally {
+          // Every load has ended by here unless one of them failed. Left alone, the worker
+          // threads would stay for the life of the JVM, and each one keeps the Exec session it
+          // was started in (a thread inherits it), page buffer pool included.
+          executor.shutdownNow();
         }
-      } finally {
-        // Every load has ended by here unless one of them failed. Left alone, the worker threads
-        // would stay for the life of the JVM, and each one keeps the Exec session it was started
-        // in (a thread inherits it), page buffer pool included.
-        executor.shutdownNow();
       }
       BigqueryTransactionReport report =
           getTransactionReport(task, client, statistics, this.writers.values());
@@ -122,9 +125,16 @@ public class BigqueryJavaOutputPlugin implements OutputPlugin {
       }
 
       if (task.getMode().equals("append") && task.getBeforeLoad().isPresent()) {
-        logger.info("embulk-output-bigquery: before_load will be executed");
-        logger.info("embulk-output-bigquery: {}", task.getBeforeLoad().get());
-        client.executeQuery(task.getBeforeLoad().get());
+        if (paths.isEmpty()) {
+          // Not run on an empty input, as before the run went on past "Nothing for transfer":
+          // a before_load that clears what the input is about to replace would otherwise leave
+          // the destination cleared with nothing appended. (ruby has no before_load.)
+          logger.info("embulk-output-bigquery: before_load is skipped, nothing to load");
+        } else {
+          logger.info("embulk-output-bigquery: before_load will be executed");
+          logger.info("embulk-output-bigquery: {}", task.getBeforeLoad().get());
+          client.executeQuery(task.getBeforeLoad().get());
+        }
       }
 
       if (task.getMode().equals("replace_backup")) {

@@ -1224,12 +1224,13 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
   }
 
   @Test
-  public void testRunReplaceModeDeletesTempTableWhenPathsAreEmpty() throws Exception {
+  public void testRunReplaceModeCopiesTheEmptyTempTableWhenInputIsEmpty() throws Exception {
     // With zero input records, BigqueryPageOutput#add() is never called, so no writer is ever
-    // registered and no intermediate file gets created: paths.isEmpty() is true, and transaction()
-    // returns right after creating the destination table, before ever reaching the load/copy
-    // logic. The temp table (already created by autoCreate()) must still be deleted via the
-    // guaranteed finally block.
+    // registered and no intermediate file gets created: paths.isEmpty() is true. transaction()
+    // used to return right after creating the destination table, leaving the destination's old
+    // rows in place. Now, as in ruby, the run goes on without a load: the report reads the
+    // (empty) temp table's row count, the WRITE_TRUNCATE copy empties the destination, and
+    // updateTableIfNeed() still runs. The temp table is still deleted on the way out.
     try (RequestCursor requests =
         BigqueryMockWebServerTestUtil.runWithMockServer(
             embulk,
@@ -1239,6 +1240,9 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
             datasetResponse(),
             tableResponse(),
             tableResponse(), // the destination table, created up front
+            tableResponseWithNumRows(0),
+            createCopyJobResponse("testjob"),
+            waitForCopyJobResponse("testjob"),
             tableResponse(),
             deleteResponse())) {
       assertGetDataset(requests.next());
@@ -1246,12 +1250,161 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
       RecordedRequest createTempTable = requests.next();
       assertPostTables(createTempTable);
       String tempTableId = tableIdOf(requestBodyJson(createTempTable), "tableReference");
-      assertPostTables(requests.next()); // the destination table, created up front
       assertMatches(tempTableId, "LOAD_TEMP_.*_table");
+
+      // The destination table, created up front by autoCreate(); it is not created again.
+      RecordedRequest createTable = requests.next();
+      assertPostTables(createTable);
+      assertEquals("table", tableIdOf(requestBodyJson(createTable), "tableReference"));
+
+      assertGetTable(requests.next(), tempTableId); // getTransactionReport()
+
+      RecordedRequest createJob = requests.next();
+      assertPostJobs(createJob);
+      JSONObject copyConfig = jobConfig(createJob, "copy");
+      assertEquals(tempTableId, firstSourceTableId(copyConfig));
+      assertEquals("table", tableIdOf(copyConfig, "destinationTable"));
+      assertEquals("WRITE_TRUNCATE", copyConfig.getString("writeDisposition"));
+
+      assertGetJobStatus(requests.next(), "testjob");
+
+      assertGetTable(requests.next(), "table"); // updateTableIfNeed()
+
+      assertDeleteTable(requests.next(), tempTableId);
+    }
+  }
+
+  // The same empty run without a temp table: no load and no copy, but the table update still
+  // runs, as ruby's patch_table does whatever the input was.
+  @Test
+  public void testRunAppendDirectModeUpdatesTheTableWhenInputIsEmpty() throws Exception {
+    try (RequestCursor requests =
+        BigqueryMockWebServerTestUtil.runWithMockServer(
+            embulk,
+            testFolder,
+            loadTestHostConfig(embulk, c -> c.set("mode", "append_direct")),
+            Collections.singletonList("c0:string"),
+            datasetResponse(),
+            tableResponse(),
+            tableResponse())) {
+      assertGetDataset(requests.next());
+      assertPostTables(requests.next()); // autoCreate()
+      assertGetTable(requests.next(), "table"); // updateTableIfNeed()
+    }
+  }
+
+  // Likewise for delete_in_advance: the destination is deleted and made again before the input
+  // is read, so an empty input leaves it empty, and the table update still runs with no load.
+  @Test
+  public void testRunDeleteInAdvanceModeUpdatesTheTableWhenInputIsEmpty() throws Exception {
+    try (RequestCursor requests =
+        BigqueryMockWebServerTestUtil.runWithMockServer(
+            embulk,
+            testFolder,
+            loadTestHostConfig(embulk, c -> c.set("mode", "delete_in_advance")),
+            Collections.singletonList("c0:string"),
+            datasetResponse(),
+            deleteResponse(),
+            tableResponse(),
+            tableResponse())) {
+      assertGetDataset(requests.next());
+      assertDeleteTable(requests.next(), "table"); // autoCreate()
 
       RecordedRequest createTable = requests.next();
       assertPostTables(createTable);
       assertEquals("table", tableIdOf(requestBodyJson(createTable), "tableReference"));
+
+      assertGetTable(requests.next(), "table"); // updateTableIfNeed()
+    }
+  }
+
+  // An empty append still copies the (empty) temp table, but before_load is not run: as before
+  // the run went on past "Nothing for transfer", so a before_load that clears what the input is
+  // about to replace can't leave the destination cleared with nothing appended.
+  @Test
+  public void testRunAppendModeSkipsBeforeLoadWhenInputIsEmpty() throws Exception {
+    try (RequestCursor requests =
+        BigqueryMockWebServerTestUtil.runWithMockServer(
+            embulk,
+            testFolder,
+            loadTestHostConfig(
+                embulk,
+                c ->
+                    c.set("mode", "append")
+                        .set("before_load", "DELETE FROM `dataset.table` WHERE true")),
+            Collections.singletonList("c0:string"),
+            datasetResponse(),
+            tableResponse(),
+            tableResponse(),
+            tableResponseWithNumRows(0),
+            createCopyJobResponse("testjob"),
+            waitForCopyJobResponse("testjob"),
+            tableResponse(),
+            deleteResponse())) {
+      assertGetDataset(requests.next());
+
+      RecordedRequest createTempTable = requests.next();
+      assertPostTables(createTempTable);
+      String tempTableId = tableIdOf(requestBodyJson(createTempTable), "tableReference");
+
+      assertPostTables(requests.next()); // autoCreate(), the destination
+
+      assertGetTable(requests.next(), tempTableId); // getTransactionReport()
+
+      // No query job for before_load: the next job is the copy.
+      RecordedRequest createJob = requests.next();
+      assertPostJobs(createJob);
+      JSONObject copyConfig = jobConfig(createJob, "copy");
+      assertEquals(tempTableId, firstSourceTableId(copyConfig));
+      assertEquals("table", tableIdOf(copyConfig, "destinationTable"));
+      assertEquals("WRITE_APPEND", copyConfig.getString("writeDisposition"));
+
+      assertGetJobStatus(requests.next(), "testjob");
+
+      assertGetTable(requests.next(), "table"); // updateTableIfNeed()
+
+      assertDeleteTable(requests.next(), tempTableId);
+    }
+  }
+
+  // An empty merge still runs the MERGE query against the (empty) temp table, as ruby does.
+  @Test
+  public void testRunMergeModeMergesTheEmptyTempTableWhenInputIsEmpty() throws Exception {
+    try (RequestCursor requests =
+        BigqueryMockWebServerTestUtil.runWithMockServer(
+            embulk,
+            testFolder,
+            loadTestHostConfig(
+                embulk, c -> c.set("mode", "merge").set("merge_keys", Arrays.asList("c0"))),
+            Collections.singletonList("c0:string"),
+            datasetResponse(),
+            tableResponse(),
+            tableResponse(),
+            tableResponseWithNumRows(0),
+            createQueryJobResponse("testjob"),
+            waitForQueryJobResponse("testjob"),
+            tableResponse(),
+            deleteResponse())) {
+      assertGetDataset(requests.next());
+
+      RecordedRequest createTempTable = requests.next();
+      assertPostTables(createTempTable);
+      String tempTableId = tableIdOf(requestBodyJson(createTempTable), "tableReference");
+
+      assertPostTables(requests.next()); // autoCreate(), the destination
+
+      assertGetTable(requests.next(), tempTableId); // getTransactionReport()
+
+      RecordedRequest createJob = requests.next();
+      assertPostJobs(createJob);
+      String mergeQuery = jobConfig(createJob, "query").getString("query");
+      assertTrue(
+          mergeQuery.matches(
+              "(?s).*MERGE.*`table`.*" + java.util.regex.Pattern.quote(tempTableId) + ".*"));
+
+      assertGetJobStatus(requests.next(), "testjob");
+
+      assertGetTable(requests.next(), "table"); // updateTableIfNeed()
 
       assertDeleteTable(requests.next(), tempTableId);
     }
