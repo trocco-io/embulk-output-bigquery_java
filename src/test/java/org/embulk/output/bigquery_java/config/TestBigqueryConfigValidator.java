@@ -72,6 +72,43 @@ public class TestBigqueryConfigValidator extends BigqueryConfigTestBase {
     assertTrue(e.getMessage().contains("time_partitioning.type"));
   }
 
+  // The MERGE statement can't name a partition, so the run would fail after the load: refused
+  // with the rest of the config, before any table is made.
+  @Test
+  public void validate_rejectsMergeWithAPartitionDecorator() {
+    ConfigException e =
+        assertThrows(
+            ConfigException.class,
+            () ->
+                BigqueryConfigValidator.validate(
+                    taskWith(c -> c.set("mode", "merge").set("table", "table$20160929")),
+                    STRING_COLUMNS));
+    assertEquals(
+        "`mode: merge` does not support a partition decorator on `table`: table$20160929",
+        e.getMessage());
+    // A decorator still to be expanded is one too.
+    assertThrows(
+        ConfigException.class,
+        () ->
+            BigqueryConfigValidator.validate(
+                taskWith(c -> c.set("mode", "merge").set("table", "table$%Y%m%d")),
+                STRING_COLUMNS));
+  }
+
+  // Only merge: the modes that copy or load take a partition, and merge takes a plain table.
+  @Test
+  public void validate_acceptsAPartitionDecoratorInTheOtherModesAndMergeWithoutOne() {
+    for (String mode : new String[] {"replace", "append", "append_direct", "delete_in_advance"}) {
+      BigqueryConfigValidator.validate(
+          taskWith(c -> c.set("mode", mode).set("table", "table$20160929")), STRING_COLUMNS);
+    }
+    BigqueryConfigValidator.validate(
+        taskWith(c -> c.set("mode", "merge").set("table", "table")), STRING_COLUMNS);
+    // A `$` at the end is no decorator.
+    BigqueryConfigValidator.validate(
+        taskWith(c -> c.set("mode", "merge").set("table", "table$")), STRING_COLUMNS);
+  }
+
   @Test
   public void validate_acceptsAKnownTimePartitioningType() {
     BigqueryConfigValidator.validate(
