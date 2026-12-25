@@ -3,26 +3,33 @@ package org.embulk.output.bigquery_java.converter;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import java.math.BigDecimal;
 import java.util.List;
+import java.util.Locale;
 import org.embulk.output.bigquery_java.BigqueryUtil;
+import org.embulk.output.bigquery_java.config.BigqueryColumnOptionType;
 import org.embulk.output.bigquery_java.config.BigqueryFieldOption;
-import org.embulk.output.bigquery_java.config.PluginTask;
+import org.embulk.output.bigquery_java.converter.time.RubyCompatibleTimeParser;
+import org.embulk.output.bigquery_java.converter.time.RubyCompatibleTimeParserFactory;
 import org.embulk.output.bigquery_java.exception.BigqueryNotSupportedTypeException;
 import org.embulk.output.bigquery_java.exception.BigqueryTypeCastException;
-import org.embulk.util.timestamp.TimestampFormatter;
 
 public class BigqueryRecordConverter {
 
-  @SuppressWarnings("deprecation")
+  // `scale` is the RECORD column's, which every NUMERIC field in it is rounded to, at any depth:
+  // ruby hands the column's scale down to its fields' converters.
   public static JsonNode convertRecordValue(
-      JsonNode data, List<BigqueryFieldOption> fields, PluginTask task) {
+      JsonNode data,
+      List<BigqueryFieldOption> fields,
+      RubyCompatibleTimeParserFactory timeParserFactory,
+      int scale) {
     if (data == null || data.isNull()) {
       return data;
     }
     if (data.isArray()) {
       ArrayNode arrayNode = BigqueryUtil.getObjectMapper().createArrayNode();
       for (JsonNode element : data) {
-        arrayNode.add(convertRecordValue(element, fields, task));
+        arrayNode.add(convertRecordValue(element, fields, timeParserFactory, scale));
       }
       return arrayNode;
     }
@@ -37,32 +44,65 @@ public class BigqueryRecordConverter {
         continue;
       }
       JsonNode value = result.get(fieldName);
+      // The type as the visitors take it, once for the field rather than for each value.
+      String type = field.getType().toUpperCase(Locale.ROOT);
+      if (type.equals("RECORD")) {
+        // A nested record, or each of a REPEATED one's (convertRecordValue takes an array).
+        result.set(
+            fieldName,
+            field.getFields().isPresent()
+                ? convertRecordValue(value, field.getFields().get(), timeParserFactory, scale)
+                : value);
+        continue;
+      }
+      // The parser a time field is read with, looked up once for the field, not once for each
+      // element of a REPEATED one; null for a field of any other type.
+      BigqueryColumnOptionType timeType = timeTypeOf(type);
+      RubyCompatibleTimeParser parser =
+          timeType == null ? null : timeParserFactory.parserFor(field, timeType);
       if (field.getMode().equalsIgnoreCase("REPEATED") && value.isArray()) {
         ArrayNode convertedArray = BigqueryUtil.getObjectMapper().createArrayNode();
         for (JsonNode element : value) {
-          convertedArray.add(convertFieldValue(element, field, task));
+          convertedArray.add(convertFieldValue(element, type, timeType, parser, scale));
         }
         result.set(fieldName, convertedArray);
       } else {
-        result.set(fieldName, convertFieldValue(value, field, task));
+        result.set(fieldName, convertFieldValue(value, type, timeType, parser, scale));
       }
     }
     return result;
   }
 
-  @SuppressWarnings("deprecation")
-  public static JsonNode convertFieldValue(
-      JsonNode value, BigqueryFieldOption field, PluginTask task) {
+  // The type of a time field, or null for any other.
+  private static BigqueryColumnOptionType timeTypeOf(String type) {
+    switch (type) {
+      case "TIMESTAMP":
+      case "DATETIME":
+      case "DATE":
+        return BigqueryColumnOptionType.valueOf(type);
+      default:
+        return null;
+    }
+  }
+
+  // A field's value other than a RECORD's: `type` upper-cased, and for a time field its
+  // `timeType` and `parser` (null for any other).
+  private static JsonNode convertFieldValue(
+      JsonNode value,
+      String type,
+      BigqueryColumnOptionType timeType,
+      RubyCompatibleTimeParser parser,
+      int scale) {
     if (value == null || value.isNull()) {
       return value;
     }
 
-    String type = field.getType().toUpperCase();
     switch (type) {
       case "STRING":
       case "JSON":
-      case "NUMERIC":
         return value;
+      case "NUMERIC":
+        return convertToNumeric(value, scale);
       case "BOOLEAN":
         return convertToBoolean(value);
       case "INTEGER":
@@ -70,88 +110,101 @@ public class BigqueryRecordConverter {
       case "FLOAT":
         return convertToFloat(value);
       case "TIMESTAMP":
-        return convertTimestamp(value, field, task, "%Y-%m-%d %H:%M:%S.%6N %:z");
       case "DATETIME":
-        return convertTimestamp(value, field, task, "%Y-%m-%d %H:%M:%S.%6N");
       case "DATE":
-        return convertTimestamp(value, field, task, "%Y-%m-%d");
-      case "RECORD":
-        if (field.getFields().isPresent()) {
-          return convertRecordValue(value, field.getFields().get(), task);
+        // Only where the value is read at all, see RubyCompatibleTimeParser#reads(): a TIMESTAMP
+        // or DATETIME with no timestamp_format is left as it is, a number included (ruby: `val`).
+        if (!parser.reads(timeType)) {
+          return value;
         }
-        return value;
+        // A string only, as ruby's Time.parse and Time.strptime take: a number, a boolean or an
+        // object is a TypeError there, i.e. a type-cast error (asText() would read a number as
+        // its digits, and an object as "").
+        if (!value.isTextual()) {
+          throw new BigqueryTypeCastException(
+              String.format("%s cannot be converted to %s", value, type));
+        }
+        // The same reading as a string column's: ruby converts a nested field with the same
+        // string_converter. A value the pattern doesn't read is a BigqueryTypeCastException, as
+        // for the other nested types (ruby: with_typecast_error in the field's converter, which
+        // the RECORD's own one then reports for the whole record).
+        String converted = BigqueryStringConverter.convertTime(value.asText(), timeType, parser);
+        return BigqueryUtil.getObjectMapper().getNodeFactory().textNode(converted);
       default:
         throw new BigqueryNotSupportedTypeException(
             String.format("Unsupported field type: %s", type));
     }
   }
 
+  // A boolean as it is, and the strings "true" and "false" exactly, as ruby compares the value
+  // with them: no other case, and nothing else.
   private static JsonNode convertToBoolean(JsonNode value) {
     if (value.isBoolean()) {
       return value;
     }
-    String str = value.asText();
-    if (str.equalsIgnoreCase("true")) {
+    if (value.isTextual() && value.asText().equals("true")) {
       return BigqueryUtil.getObjectMapper().getNodeFactory().booleanNode(true);
-    } else if (str.equalsIgnoreCase("false")) {
+    }
+    if (value.isTextual() && value.asText().equals("false")) {
       return BigqueryUtil.getObjectMapper().getNodeFactory().booleanNode(false);
     }
-    throw new BigqueryTypeCastException(String.format("%s cannot be converted to BOOLEAN", str));
+    throw new BigqueryTypeCastException(String.format("%s cannot be converted to BOOLEAN", value));
   }
 
+  // ruby's Integer(val) of the value as the JSON has it: an integer as it is, a number with a
+  // fraction without it, a string as RubyNumber reads it. Nothing else, a boolean or an object.
   private static JsonNode convertToInteger(JsonNode value) {
     if (value.isIntegralNumber()) {
       return value;
     }
-    try {
-      long longVal = Long.parseLong(value.asText());
-      return BigqueryUtil.getObjectMapper().getNodeFactory().numberNode(longVal);
-    } catch (NumberFormatException e) {
-      throw new BigqueryTypeCastException(
-          String.format("%s cannot be converted to INTEGER", value.asText()));
+    if (value.isNumber()) {
+      try {
+        return BigqueryStringConverter.integerNode(RubyNumber.integer(value.doubleValue()));
+      } catch (NumberFormatException e) {
+        throw new BigqueryTypeCastException(
+            String.format("%s cannot be converted to INTEGER", value));
+      }
     }
+    if (value.isTextual()) {
+      return BigqueryStringConverter.toIntegerNode(value.asText());
+    }
+    throw new BigqueryTypeCastException(String.format("%s cannot be converted to INTEGER", value));
   }
 
+  // ruby's Float(val), likewise: an integer becomes the Float nearest to it.
   private static JsonNode convertToFloat(JsonNode value) {
     if (value.isFloatingPointNumber()) {
+      // A number too large in the JSON is an infinity already, 1e400.
+      if (Double.isInfinite(value.doubleValue())) {
+        throw new BigqueryTypeCastException(
+            String.format("%s cannot be converted to FLOAT", value));
+      }
       return value;
     }
-    try {
-      double doubleVal = Double.parseDouble(value.asText());
-      return BigqueryUtil.getObjectMapper().getNodeFactory().numberNode(doubleVal);
-    } catch (NumberFormatException e) {
-      throw new BigqueryTypeCastException(
-          String.format("%s cannot be converted to FLOAT", value.asText()));
+    if (value.isNumber()) {
+      return BigqueryStringConverter.floatNode(RubyNumber.toFloat(value.bigIntegerValue()), value);
     }
+    if (value.isTextual()) {
+      return BigqueryStringConverter.toFloatNode(value.asText());
+    }
+    throw new BigqueryTypeCastException(String.format("%s cannot be converted to FLOAT", value));
   }
 
-  @SuppressWarnings("deprecation")
-  private static JsonNode convertTimestamp(
-      JsonNode value, BigqueryFieldOption field, PluginTask task, String outputFormat) {
-    String src = value.asText();
-    String pattern;
-    String timezone;
-
-    if (field.getTimestampFormat().isPresent()) {
-      pattern = field.getTimestampFormat().get();
-      timezone = field.getTimezone();
-    } else {
-      // Users must care of BQ format by themselves with no timestamp_format
-      return value;
+  // ruby's BigDecimal(val.to_s) of the value as the JSON has it, rounded as a string column's
+  // is: a string as RubyDecimal reads it, an integer as it is, and a number with a fraction or
+  // an exponent by the digits ruby writes a Float with. Anything else, a boolean, an object or
+  // an array, is 0 there, its to_s beginning with no number: here too.
+  private static JsonNode convertToNumeric(JsonNode value, int scale) {
+    if (value.isTextual()) {
+      return BigqueryStringConverter.toNumericNode(value.asText(), scale);
     }
-
-    try {
-      TimestampFormatter parser =
-          TimestampFormatter.builder(pattern, true).setDefaultZoneFromString(timezone).build();
-      org.embulk.spi.time.Timestamp ts = org.embulk.spi.time.Timestamp.ofInstant(parser.parse(src));
-      TimestampFormatter formatter =
-          TimestampFormatter.builder(outputFormat, true).setDefaultZoneFromString(timezone).build();
-      return BigqueryUtil.getObjectMapper()
-          .getNodeFactory()
-          .textNode(formatter.format(ts.getInstant()));
-    } catch (Exception e) {
-      // Fall back to original value if parsing fails (consistent with Ruby version)
-      return value;
+    if (value.isIntegralNumber()) {
+      return BigqueryStringConverter.numericNode(
+          RubyDecimal.of(new BigDecimal(value.bigIntegerValue())), scale);
     }
+    if (value.isNumber()) {
+      return BigqueryStringConverter.numericNode(RubyDecimal.of(value.doubleValue()), scale);
+    }
+    return BigqueryStringConverter.numericNode(RubyDecimal.of(BigDecimal.ZERO), scale);
   }
 }
