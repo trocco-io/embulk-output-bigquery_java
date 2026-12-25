@@ -155,6 +155,39 @@ public final class RubyNumber {
     return new BigDecimal(value).toBigInteger();
   }
 
+  // value.to_s of a Float, as JRuby 9.1 writes it: the digits and a point from 0.0001 up to 1e19
+  // ("3000000000.0"), and with an exponent of two digits or more outside of that ("1.0e+19",
+  // "1.0e-05"). The digits are RubyDecimal.of(double)'s, so 15 of them from 1e19 to 1e20.
+  // They are JRuby 9.1's on Java 8, which this is built for: a later Java writes fewer digits for
+  // some numbers (see there), the same number in another text.
+  public static String text(double value) {
+    if (Double.isNaN(value)) {
+      return "NaN";
+    }
+    if (Double.isInfinite(value)) {
+      return value > 0 ? "Infinity" : "-Infinity";
+    }
+    String sign = value < 0 || 1 / value < 0 ? "-" : "";
+    if (value == 0) {
+      return sign + "0.0";
+    }
+    BigDecimal number = RubyDecimal.of(value).value().abs().stripTrailingZeros();
+    int exponent = number.precision() - number.scale() - 1;
+    if (exponent >= -4 && exponent < 19) {
+      String plain = number.toPlainString();
+      return sign + (plain.indexOf('.') < 0 ? plain + ".0" : plain);
+    }
+    // No String.format(): it writes the digits of the default locale, which are not always 0-9.
+    String digits = number.unscaledValue().toString();
+    String power = Integer.toString(Math.abs(exponent));
+    return sign
+        + digits.charAt(0)
+        + "."
+        + (digits.length() > 1 ? digits.substring(1) : "0")
+        + (exponent < 0 ? "e-" : "e+")
+        + (power.length() < 2 ? "0" + power : power);
+  }
+
   // Float(text): spaces around, a sign, digits with an optional fraction and an optional
   // exponent, with single underscores between digits allowed. Always decimal, "010" is 10.0.
   // No digit is needed before the point, ".5", but one is after it: "5." is not a Float. No

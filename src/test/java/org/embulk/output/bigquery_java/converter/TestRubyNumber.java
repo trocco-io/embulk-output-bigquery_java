@@ -93,6 +93,8 @@ public class TestRubyNumber {
         return Double.toString(RubyNumber.toFloat(RubyNumber.integer(text)));
       case "decimal":
         return RubyDecimal.parse(text).roundCeiling(9).toString();
+      case "float_to_s":
+        return RubyNumber.text(RubyNumber.toFloat(text));
       case "float_to_decimal":
         return RubyDecimal.of(RubyNumber.toFloat(text)).roundCeiling(9).toString();
       default:
