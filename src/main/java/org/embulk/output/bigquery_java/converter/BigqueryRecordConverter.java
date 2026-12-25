@@ -16,17 +16,20 @@ import org.embulk.output.bigquery_java.exception.BigqueryTypeCastException;
 
 public class BigqueryRecordConverter {
 
+  // `scale` is the RECORD column's, which every NUMERIC field in it is rounded to, at any depth:
+  // ruby hands the column's scale down to its fields' converters.
   public static JsonNode convertRecordValue(
       JsonNode data,
       List<BigqueryFieldOption> fields,
-      RubyCompatibleTimeParserFactory timeParserFactory) {
+      RubyCompatibleTimeParserFactory timeParserFactory,
+      int scale) {
     if (data == null || data.isNull()) {
       return data;
     }
     if (data.isArray()) {
       ArrayNode arrayNode = BigqueryUtil.getObjectMapper().createArrayNode();
       for (JsonNode element : data) {
-        arrayNode.add(convertRecordValue(element, fields, timeParserFactory));
+        arrayNode.add(convertRecordValue(element, fields, timeParserFactory, scale));
       }
       return arrayNode;
     }
@@ -48,7 +51,7 @@ public class BigqueryRecordConverter {
         result.set(
             fieldName,
             field.getFields().isPresent()
-                ? convertRecordValue(value, field.getFields().get(), timeParserFactory)
+                ? convertRecordValue(value, field.getFields().get(), timeParserFactory, scale)
                 : value);
         continue;
       }
@@ -60,11 +63,11 @@ public class BigqueryRecordConverter {
       if (field.getMode().equalsIgnoreCase("REPEATED") && value.isArray()) {
         ArrayNode convertedArray = BigqueryUtil.getObjectMapper().createArrayNode();
         for (JsonNode element : value) {
-          convertedArray.add(convertFieldValue(element, type, timeType, parser));
+          convertedArray.add(convertFieldValue(element, type, timeType, parser, scale));
         }
         result.set(fieldName, convertedArray);
       } else {
-        result.set(fieldName, convertFieldValue(value, type, timeType, parser));
+        result.set(fieldName, convertFieldValue(value, type, timeType, parser, scale));
       }
     }
     return result;
@@ -88,7 +91,8 @@ public class BigqueryRecordConverter {
       JsonNode value,
       String type,
       BigqueryColumnOptionType timeType,
-      RubyCompatibleTimeParser parser) {
+      RubyCompatibleTimeParser parser,
+      int scale) {
     if (value == null || value.isNull()) {
       return value;
     }
@@ -98,7 +102,7 @@ public class BigqueryRecordConverter {
       case "JSON":
         return value;
       case "NUMERIC":
-        return convertToNumeric(value);
+        return convertToNumeric(value, scale);
       case "BOOLEAN":
         return convertToBoolean(value);
       case "INTEGER":
@@ -186,22 +190,21 @@ public class BigqueryRecordConverter {
     throw new BigqueryTypeCastException(String.format("%s cannot be converted to FLOAT", value));
   }
 
-  // ruby's BigDecimal(val.to_s) of the value as the JSON has it: a string as RubyDecimal reads
-  // it, an integer as it is, and a number with a fraction or an exponent by the digits ruby
-  // writes a Float with. Anything else, a boolean, an object or an array, is 0 there, its to_s
-  // beginning with no number: here too. Rounded to the default scale, not to the RECORD
-  // column's `scale` as in ruby.
-  private static JsonNode convertToNumeric(JsonNode value) {
-    RubyDecimal decimal;
+  // ruby's BigDecimal(val.to_s) of the value as the JSON has it, rounded as a string column's
+  // is: a string as RubyDecimal reads it, an integer as it is, and a number with a fraction or
+  // an exponent by the digits ruby writes a Float with. Anything else, a boolean, an object or
+  // an array, is 0 there, its to_s beginning with no number: here too.
+  private static JsonNode convertToNumeric(JsonNode value, int scale) {
     if (value.isTextual()) {
-      decimal = RubyDecimal.parse(value.asText());
-    } else if (value.isIntegralNumber()) {
-      decimal = RubyDecimal.of(new BigDecimal(value.bigIntegerValue()));
-    } else if (value.isNumber()) {
-      decimal = RubyDecimal.of(value.doubleValue());
-    } else {
-      decimal = RubyDecimal.of(BigDecimal.ZERO);
+      return BigqueryStringConverter.toNumericNode(value.asText(), scale);
     }
-    return BigqueryStringConverter.numericNode(decimal, BigqueryStringConverter.DEFAULT_SCALE);
+    if (value.isIntegralNumber()) {
+      return BigqueryStringConverter.numericNode(
+          RubyDecimal.of(new BigDecimal(value.bigIntegerValue())), scale);
+    }
+    if (value.isNumber()) {
+      return BigqueryStringConverter.numericNode(RubyDecimal.of(value.doubleValue()), scale);
+    }
+    return BigqueryStringConverter.numericNode(RubyDecimal.of(BigDecimal.ZERO), scale);
   }
 }

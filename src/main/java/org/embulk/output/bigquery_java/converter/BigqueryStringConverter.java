@@ -19,7 +19,7 @@ import org.embulk.output.bigquery_java.exception.BigqueryNotSupportedTypeExcepti
 import org.embulk.output.bigquery_java.exception.BigqueryTypeCastException;
 
 public class BigqueryStringConverter {
-  static final int DEFAULT_SCALE = 9;
+  private static final int DEFAULT_SCALE = 9;
 
   public static void convertAndSet(
       ObjectNode node,
@@ -91,7 +91,10 @@ public class BigqueryStringConverter {
             if (columnOption != null && columnOption.getFields().isPresent()) {
               parsed =
                   BigqueryRecordConverter.convertRecordValue(
-                      parsed, columnOption.getFields().get(), timeParserFactory);
+                      parsed,
+                      columnOption.getFields().get(),
+                      timeParserFactory,
+                      scaleOf(columnOption));
             }
             node.set(name, parsed);
           } catch (TimeOptionException e) {
@@ -178,7 +181,8 @@ public class BigqueryStringConverter {
     return columnOption != null ? columnOption.getScale() : DEFAULT_SCALE;
   }
 
-  // ruby's string_converter for a NUMERIC.
+  // ruby's string_converter for a NUMERIC, which a field nested in a RECORD goes through too
+  // (BigqueryRecordConverter).
   static JsonNode toNumericNode(String src, int scale) {
     return numericNode(RubyDecimal.parse(src), scale);
   }

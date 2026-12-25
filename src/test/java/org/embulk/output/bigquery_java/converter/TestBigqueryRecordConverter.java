@@ -42,7 +42,7 @@ public class TestBigqueryRecordConverter {
 
   // BigqueryRecordConverter.convertRecordValue with the parsers of a UTC run.
   private static JsonNode convert(JsonNode data, List<BigqueryFieldOption> fields) {
-    return BigqueryRecordConverter.convertRecordValue(data, fields, TIME_PARSER_FACTORY);
+    return BigqueryRecordConverter.convertRecordValue(data, fields, TIME_PARSER_FACTORY, 9);
   }
 
   private PluginTask createTask() {
@@ -338,7 +338,7 @@ public class TestBigqueryRecordConverter {
   }
 
   // A nested NUMERIC goes through the same reading as a string column's, with the value as the
-  // JSON has it, and is rounded up to the default scale.
+  // JSON has it, and is rounded up to the RECORD column's scale.
   @Test
   public void testConvertNumericField_readsAsRubyBigDecimal() throws Exception {
     List<BigqueryFieldOption> fields = new ArrayList<>();
@@ -360,6 +360,29 @@ public class TestBigqueryRecordConverter {
     // As ruby writes them, for BigQuery to refuse.
     assertEquals("{\"price\":\"NaN\"}", convert(json("{\"price\":\"NaN\"}"), fields).toString());
     assertEquals("{\"price\":\"Infinity\"}", convert(json("{\"price\":1e400}"), fields).toString());
+  }
+
+  @Test
+  public void testConvertNumericField_roundsToTheColumnScaleAtAnyDepth() throws Exception {
+    ConfigSource inner = CONFIG_MAPPER_FACTORY.newConfigSource();
+    inner.set("name", "price");
+    inner.set("type", "NUMERIC");
+    ConfigSource outer = CONFIG_MAPPER_FACTORY.newConfigSource();
+    outer.set("name", "item");
+    outer.set("type", "RECORD");
+    outer.set("fields", Arrays.asList(inner));
+    List<BigqueryFieldOption> fields = new ArrayList<>();
+    fields.add(createFieldOption("price", "NUMERIC"));
+    fields.add(CONFIG_MAPPER.map(outer, BigqueryFieldOption.class));
+
+    JsonNode result =
+        BigqueryRecordConverter.convertRecordValue(
+            json("{\"price\":\"1.551\",\"item\":{\"price\":-1.559}}"),
+            fields,
+            TIME_PARSER_FACTORY,
+            2);
+
+    assertEquals("{\"price\":1.56,\"item\":{\"price\":-1.55}}", result.toString());
   }
 
   @Test
@@ -448,7 +471,7 @@ public class TestBigqueryRecordConverter {
     List<BigqueryFieldOption> fields = new ArrayList<>();
     fields.add(createFieldOption("created_at", "TIMESTAMP", "%Y/%m/%d %H:%M:%S"));
 
-    JsonNode result = BigqueryRecordConverter.convertRecordValue(data, fields, factoryOf(task));
+    JsonNode result = BigqueryRecordConverter.convertRecordValue(data, fields, factoryOf(task), 9);
     assertEquals("2020-05-01 12:00:00.000000 +09:00", result.get("created_at").asText());
   }
 
@@ -470,7 +493,7 @@ public class TestBigqueryRecordConverter {
             createFieldOption("updated_at", "DATETIME", format),
             createFieldOption("birth_date", "DATE", format));
 
-    JsonNode result = BigqueryRecordConverter.convertRecordValue(data, fields, factoryOf(task));
+    JsonNode result = BigqueryRecordConverter.convertRecordValue(data, fields, factoryOf(task), 9);
     assertEquals("2020-05-01 23:00:00.000000 +09:00", result.get("created_at").asText());
     assertEquals("2020-05-01 23:00:00.000000", result.get("updated_at").asText());
     assertEquals("2020-05-01", result.get("birth_date").asText());

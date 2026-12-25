@@ -544,6 +544,25 @@ public class TestBigqueryStringConverter {
     assertEquals("{\"key\":1E+2147483648}", node.toString());
   }
 
+  // A NUMERIC nested in a RECORD is rounded to the scale of the column.
+  @Test
+  public void testConvertStringToRecord_roundsANestedNumericToTheColumnScale() {
+    ObjectNode node = BigqueryUtil.getObjectMapper().createObjectNode();
+    ConfigSource option =
+        embulk
+            .newConfig()
+            .set("name", "key")
+            .set("type", "RECORD")
+            .set("scale", 2)
+            .set(
+                "fields",
+                Arrays.asList(embulk.newConfig().set("name", "n").set("type", "NUMERIC")));
+
+    convert(
+        node, "{\"n\":\"1.231\"}", RECORD, CONFIG_MAPPER.map(option, BigqueryColumnOption.class));
+    assertEquals("{\"key\":{\"n\":1.24}}", node.toString());
+  }
+
   @Test
   public void testConvertStringToNumeric_nullAndNotANumber() {
     ObjectNode node = BigqueryUtil.getObjectMapper().createObjectNode();

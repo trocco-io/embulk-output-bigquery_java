@@ -158,6 +158,23 @@ public class TestJsonColumnVisitor {
     assertTrue(e.getMessage(), e.getMessage().startsWith("not a date cannot be converted to DATE"));
   }
 
+  // A NUMERIC nested in a RECORD is rounded to the scale of the column.
+  @Test
+  public void testJsonColumnRecordRoundsANestedNumericToTheColumnScale() throws IOException {
+    Value[] keyAndValue = {
+      new ImmutableStringValueImpl("n"), new ImmutableStringValueImpl("1.231")
+    };
+    ImmutableMapValueImpl record = new ImmutableMapValueImpl(keyAndValue);
+    Function<ConfigSource, ConfigSource> recordOfANumeric =
+        x ->
+            x.set("type", "RECORD")
+                .set("scale", 2)
+                .set("fields", Arrays.asList(field("n", "NUMERIC")));
+    assertEquals(
+        Collections.singletonMap("n", 1.24),
+        visitColumn(record, JsonColumnVisitor::jsonColumn, recordOfANumeric));
+  }
+
   private static ConfigSource field(String name, String type) {
     return CONFIG_MAPPER_FACTORY.newConfigSource().set("name", name).set("type", type);
   }
