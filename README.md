@@ -125,10 +125,6 @@ Following options are same as [bq command-line tools](https://cloud.google.com/b
 
 5 modes are provided. `replace_backup` is not supported yet.
 
-When the input has no records, the load is skipped but every other step of the mode still runs, as in the ruby plugin.
-The (empty) temporary table is copied or merged into the destination, so `replace` leaves the destination empty.
-`before_load` is not executed then.
-
 ##### append
 
 1. Load to temporary table (Create and WRITE_APPEND in parallel)
