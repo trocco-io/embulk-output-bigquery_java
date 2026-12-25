@@ -4,8 +4,11 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import java.math.BigDecimal;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.function.Function;
 import org.embulk.output.bigquery_java.BigqueryUtil;
 import org.embulk.output.bigquery_java.config.BigqueryColumnOptionType;
 import org.embulk.output.bigquery_java.config.BigqueryFieldOption;
@@ -46,13 +49,15 @@ public class BigqueryRecordConverter {
       JsonNode value = result.get(fieldName);
       // The type as the visitors take it, once for the field rather than for each value.
       String type = field.getType().toUpperCase(Locale.ROOT);
+      boolean repeated = field.getMode().equalsIgnoreCase("REPEATED");
       if (type.equals("RECORD")) {
-        // A nested record, or each of a REPEATED one's (convertRecordValue takes an array).
-        result.set(
-            fieldName,
+        // A nested record, with or without fields of its own to convert.
+        Function<JsonNode, JsonNode> record =
             field.getFields().isPresent()
-                ? convertRecordValue(value, field.getFields().get(), timeParserFactory, scale)
-                : value);
+                ? each ->
+                    convertRecordValue(each, field.getFields().get(), timeParserFactory, scale)
+                : Function.identity();
+        result.set(fieldName, repeated ? mapRepeated(value, type, record) : record.apply(value));
         continue;
       }
       // The parser a time field is read with, looked up once for the field, not once for each
@@ -60,17 +65,68 @@ public class BigqueryRecordConverter {
       BigqueryColumnOptionType timeType = timeTypeOf(type);
       RubyCompatibleTimeParser parser =
           timeType == null ? null : timeParserFactory.parserFor(field, timeType);
-      if (field.getMode().equalsIgnoreCase("REPEATED") && value.isArray()) {
-        ArrayNode convertedArray = BigqueryUtil.getObjectMapper().createArrayNode();
-        for (JsonNode element : value) {
-          convertedArray.add(convertFieldValue(element, type, timeType, parser, scale));
-        }
-        result.set(fieldName, convertedArray);
-      } else {
-        result.set(fieldName, convertFieldValue(value, type, timeType, parser, scale));
-      }
+      Function<JsonNode, JsonNode> convert =
+          each -> convertFieldValue(each, type, timeType, parser, scale);
+      result.set(fieldName, repeated ? mapRepeated(value, type, convert) : convert.apply(value));
     }
     return result;
+  }
+
+  // The value of a REPEATED field, as ruby's `val.map` makes it: each element of an array
+  // converted. An object has a `map` in ruby too, over its [key, value] pairs, so {} is [] and
+  // {"a":1} is converted as [["a",1]]. Anything else has none, which is a type-cast error.
+  private static ArrayNode mapRepeated(
+      JsonNode value, String type, Function<JsonNode, JsonNode> convert) {
+    ArrayNode converted = BigqueryUtil.getObjectMapper().createArrayNode();
+    if (value.isArray()) {
+      for (JsonNode element : value) {
+        converted.add(convert.apply(element));
+      }
+    } else if (value.isObject()) {
+      Iterator<Map.Entry<String, JsonNode>> entries = value.fields();
+      while (entries.hasNext()) {
+        Map.Entry<String, JsonNode> entry = entries.next();
+        ArrayNode pair = BigqueryUtil.getObjectMapper().createArrayNode();
+        pair.add(entry.getKey());
+        pair.add(entry.getValue());
+        converted.add(convert.apply(pair));
+      }
+    } else {
+      throw new BigqueryTypeCastException(
+          String.format("%s cannot be converted to a REPEATED %s", value, type));
+    }
+    return converted;
+  }
+
+  // ruby writes a row of no more than this many objects and arrays one inside another, the row
+  // itself being the first: a value may hold one less.
+  public static final int MAX_NESTING_WRITTEN = 100;
+
+  // What ruby fails to write as JSON fails the row here. That is a NaN or an infinity anywhere in
+  // the value (JSON::GeneratorError): a number too large for a double is read as an infinity
+  // ("1e400"), and would be written as a bare `Infinity`. And it is a value nested too deep
+  // (JSON::NestingError).
+  public static JsonNode requireWritable(JsonNode value) {
+    requireWritable(value, 1);
+    return value;
+  }
+
+  private static void requireWritable(JsonNode value, int depth) {
+    if ((value.isDouble() || value.isFloat()) && !isFinite(value.doubleValue())) {
+      throw new BigqueryTypeCastException(String.format("%s is not allowed in JSON", value));
+    }
+    if (value.isContainerNode()) {
+      if (depth >= MAX_NESTING_WRITTEN) {
+        throw new BigqueryTypeCastException(String.format("nesting of %d is too deep", depth));
+      }
+      for (JsonNode element : value) {
+        requireWritable(element, depth + 1);
+      }
+    }
+  }
+
+  private static boolean isFinite(double value) {
+    return !Double.isNaN(value) && !Double.isInfinite(value);
   }
 
   // The type of a time field, or null for any other.

@@ -574,4 +574,72 @@ public class TestBigqueryRecordConverter {
     List<BigqueryFieldOption> read = Arrays.asList(createFieldOption("ts", "TIMESTAMP", "%s"));
     assertThrows(BigqueryTypeCastException.class, () -> convert(data, read));
   }
+
+  private JsonNode convertRepeated(String type, String json) throws Exception {
+    List<BigqueryFieldOption> fields = new ArrayList<>();
+    fields.add(createFieldOptionWithMode("v", type, "REPEATED"));
+    return convert(OBJECT_MAPPER.readTree(json), fields);
+  }
+
+  // ruby maps over the value of a REPEATED field, and a value with no `map` is a type-cast error.
+  @Test
+  public void testConvertRepeatedMode_refusesAValueThatIsNotAnArray() {
+    for (String type : new String[] {"STRING", "INTEGER", "FLOAT", "BOOLEAN", "RECORD", "JSON"}) {
+      for (String json : new String[] {"{\"v\":\"a\"}", "{\"v\":5}", "{\"v\":true}"}) {
+        BigqueryTypeCastException e =
+            assertThrows(
+                type + " " + json,
+                BigqueryTypeCastException.class,
+                () -> convertRepeated(type, json));
+        assertTrue(e.getMessage(), e.getMessage().contains("cannot be converted to a REPEATED"));
+      }
+    }
+  }
+
+  @Test
+  public void testConvertRepeatedMode_leavesANullAndConvertsEachElement() throws Exception {
+    assertEquals("{\"v\":null}", convertRepeated("INTEGER", "{\"v\":null}").toString());
+    assertEquals("{\"v\":[]}", convertRepeated("INTEGER", "{\"v\":[]}").toString());
+    assertEquals(
+        "{\"v\":[1,null,2]}", convertRepeated("INTEGER", "{\"v\":[\"1\",null,2]}").toString());
+  }
+
+  // An object has a `map` in ruby, over its [key, value] pairs: {} is [], and each pair of
+  // another is converted as an element.
+  @Test
+  public void testConvertRepeatedMode_mapsAnObjectAsItsPairs() throws Exception {
+    for (String type : new String[] {"STRING", "INTEGER", "FLOAT", "BOOLEAN", "RECORD", "JSON"}) {
+      assertEquals(type, "{\"v\":[]}", convertRepeated(type, "{\"v\":{}}").toString());
+    }
+    assertEquals(
+        "{\"v\":[[\"a\",1],[\"b\",2]]}",
+        convertRepeated("STRING", "{\"v\":{\"a\":1,\"b\":2}}").toString());
+    assertEquals("{\"v\":[[\"a\",1]]}", convertRepeated("RECORD", "{\"v\":{\"a\":1}}").toString());
+    assertThrows(
+        BigqueryTypeCastException.class, () -> convertRepeated("INTEGER", "{\"v\":{\"a\":1}}"));
+    assertThrows(
+        BigqueryTypeCastException.class, () -> convertRepeated("BOOLEAN", "{\"v\":{\"a\":1}}"));
+  }
+
+  @Test
+  public void testConvertRepeatedRecordWithFields() throws Exception {
+    ConfigSource inner = CONFIG_MAPPER_FACTORY.newConfigSource().set("name", "n");
+    ConfigSource outer =
+        CONFIG_MAPPER_FACTORY
+            .newConfigSource()
+            .set("name", "v")
+            .set("type", "RECORD")
+            .set("mode", "REPEATED")
+            .set("fields", java.util.Arrays.asList(inner.set("type", "INTEGER")));
+    List<BigqueryFieldOption> fields = new ArrayList<>();
+    fields.add(CONFIG_MAPPER.map(outer, BigqueryFieldOption.class));
+
+    assertEquals(
+        "{\"v\":[{\"n\":1},{\"n\":2}]}",
+        convert(OBJECT_MAPPER.readTree("{\"v\":[{\"n\":\"1\"},{\"n\":2}]}"), fields).toString());
+    assertEquals("{\"v\":[]}", convert(OBJECT_MAPPER.readTree("{\"v\":{}}"), fields).toString());
+    assertThrows(
+        BigqueryTypeCastException.class,
+        () -> convert(OBJECT_MAPPER.readTree("{\"v\":5}"), fields));
+  }
 }
