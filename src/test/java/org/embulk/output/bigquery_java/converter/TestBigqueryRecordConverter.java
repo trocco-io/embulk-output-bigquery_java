@@ -42,7 +42,7 @@ public class TestBigqueryRecordConverter {
 
   // BigqueryRecordConverter.convertRecordValue with the parsers of a UTC run.
   private static JsonNode convert(JsonNode data, List<BigqueryFieldOption> fields) {
-    return BigqueryRecordConverter.convertRecordValue(data, fields, TIME_PARSER_FACTORY);
+    return BigqueryRecordConverter.convertRecordValue(data, fields, TIME_PARSER_FACTORY, 9);
   }
 
   private PluginTask createTask() {
@@ -159,6 +159,82 @@ public class TestBigqueryRecordConverter {
   }
 
   @Test
+  public void testConvertBooleanField_takesTrueAndFalseExactly() throws Exception {
+    List<BigqueryFieldOption> fields = new ArrayList<>();
+    fields.add(createFieldOption("flag", "BOOLEAN"));
+
+    assertEquals("{\"flag\":true}", convert(json("{\"flag\":\"true\"}"), fields).toString());
+    assertEquals("{\"flag\":false}", convert(json("{\"flag\":\"false\"}"), fields).toString());
+    assertEquals("{\"flag\":false}", convert(json("{\"flag\":false}"), fields).toString());
+    for (String value : new String[] {"\"TRUE\"", "\"False\"", "\" true\"", "\"1\"", "1", "{}"}) {
+      JsonNode data = json("{\"flag\":" + value + "}");
+      assertThrows(value, BigqueryTypeCastException.class, () -> convert(data, fields));
+    }
+  }
+
+  // A nested field goes through the same reading as a string column, ruby's Integer() and
+  // Float(), with the value as the JSON has it: a number, a string or something else.
+  @Test
+  public void testConvertIntegerField_readsAsRubyInteger() throws Exception {
+    List<BigqueryFieldOption> fields = new ArrayList<>();
+    fields.add(createFieldOption("count", "INTEGER"));
+
+    assertEquals("{\"count\":1000}", convert(json("{\"count\":\" 1_000 \"}"), fields).toString());
+    assertEquals("{\"count\":26}", convert(json("{\"count\":\"0x1A\"}"), fields).toString());
+    assertEquals(
+        "{\"count\":12345678901234567890}",
+        convert(json("{\"count\":\"12345678901234567890\"}"), fields).toString());
+    assertEquals(
+        "{\"count\":12345678901234567890}",
+        convert(json("{\"count\":12345678901234567890}"), fields).toString());
+    // A number with a fraction loses it, toward zero.
+    assertEquals("{\"count\":1}", convert(json("{\"count\":1.9}"), fields).toString());
+    assertEquals("{\"count\":-1}", convert(json("{\"count\":-1.9}"), fields).toString());
+    assertEquals("{\"count\":1000}", convert(json("{\"count\":1e3}"), fields).toString());
+    assertEquals("{\"count\":null}", convert(json("{\"count\":null}"), fields).toString());
+  }
+
+  @Test
+  public void testConvertIntegerField_notAnInteger() throws Exception {
+    List<BigqueryFieldOption> fields = new ArrayList<>();
+    fields.add(createFieldOption("count", "INTEGER"));
+
+    for (String value : new String[] {"\"1.5\"", "\"\"", "\"abc\"", "true", "{}", "[1]"}) {
+      JsonNode data = json("{\"count\":" + value + "}");
+      assertThrows(value, BigqueryTypeCastException.class, () -> convert(data, fields));
+    }
+  }
+
+  @Test
+  public void testConvertFloatField_readsAsRubyFloat() throws Exception {
+    List<BigqueryFieldOption> fields = new ArrayList<>();
+    fields.add(createFieldOption("value", "FLOAT"));
+
+    assertEquals("{\"value\":1000.5}", convert(json("{\"value\":\"1_000.5\"}"), fields).toString());
+    assertEquals("{\"value\":1000.0}", convert(json("{\"value\":\"1e3\"}"), fields).toString());
+    assertEquals("{\"value\":3.14}", convert(json("{\"value\":3.14}"), fields).toString());
+    // An integer becomes a Float.
+    assertEquals("{\"value\":5.0}", convert(json("{\"value\":5}"), fields).toString());
+    assertEquals("{\"value\":null}", convert(json("{\"value\":null}"), fields).toString());
+  }
+
+  @Test
+  public void testConvertFloatField_notAFloat() throws Exception {
+    List<BigqueryFieldOption> fields = new ArrayList<>();
+    fields.add(createFieldOption("value", "FLOAT"));
+
+    for (String value :
+        new String[] {"\"1.\"", "\"\"", "\"NaN\"", "\"1e400\"", "1e400", "-1e400", "false", "{}"}) {
+      JsonNode data = json("{\"value\":" + value + "}");
+      assertThrows(value, BigqueryTypeCastException.class, () -> convert(data, fields));
+    }
+  }
+
+  private static JsonNode json(String text) throws Exception {
+    return OBJECT_MAPPER.readTree(text);
+  }
+
+  @Test
   public void testConvertTimestampField() throws Exception {
     ObjectNode data = OBJECT_MAPPER.createObjectNode();
     data.put("created_at", "2020/05/01 12:00:00");
@@ -261,6 +337,54 @@ public class TestBigqueryRecordConverter {
     assertEquals(123, result.get("metadata").get("num").asInt());
   }
 
+  // A nested NUMERIC goes through the same reading as a string column's, with the value as the
+  // JSON has it, and is rounded up to the RECORD column's scale.
+  @Test
+  public void testConvertNumericField_readsAsRubyBigDecimal() throws Exception {
+    List<BigqueryFieldOption> fields = new ArrayList<>();
+    fields.add(createFieldOption("price", "NUMERIC"));
+
+    assertEquals(
+        "{\"price\":1000.5}", convert(json("{\"price\":\" 1_000.5 \"}"), fields).toString());
+    assertEquals("{\"price\":99.99}", convert(json("{\"price\":99.99}"), fields).toString());
+    assertEquals("{\"price\":5}", convert(json("{\"price\":5}"), fields).toString());
+    assertEquals(
+        "{\"price\":0.12345679}", convert(json("{\"price\":0.1234567891}"), fields).toString());
+    assertEquals("{\"price\":null}", convert(json("{\"price\":null}"), fields).toString());
+    // The number a text begins with, and 0 for one that begins with none or for anything else.
+    assertEquals("{\"price\":1}", convert(json("{\"price\":\"1,000\"}"), fields).toString());
+    for (String value : new String[] {"\"abc\"", "true", "{}", "[1]"}) {
+      JsonNode result = convert(json("{\"price\":" + value + "}"), fields);
+      assertEquals(value, 0, result.get("price").decimalValue().signum());
+    }
+    // As ruby writes them, for BigQuery to refuse.
+    assertEquals("{\"price\":\"NaN\"}", convert(json("{\"price\":\"NaN\"}"), fields).toString());
+    assertEquals("{\"price\":\"Infinity\"}", convert(json("{\"price\":1e400}"), fields).toString());
+  }
+
+  @Test
+  public void testConvertNumericField_roundsToTheColumnScaleAtAnyDepth() throws Exception {
+    ConfigSource inner = CONFIG_MAPPER_FACTORY.newConfigSource();
+    inner.set("name", "price");
+    inner.set("type", "NUMERIC");
+    ConfigSource outer = CONFIG_MAPPER_FACTORY.newConfigSource();
+    outer.set("name", "item");
+    outer.set("type", "RECORD");
+    outer.set("fields", Arrays.asList(inner));
+    List<BigqueryFieldOption> fields = new ArrayList<>();
+    fields.add(createFieldOption("price", "NUMERIC"));
+    fields.add(CONFIG_MAPPER.map(outer, BigqueryFieldOption.class));
+
+    JsonNode result =
+        BigqueryRecordConverter.convertRecordValue(
+            json("{\"price\":\"1.551\",\"item\":{\"price\":-1.559}}"),
+            fields,
+            TIME_PARSER_FACTORY,
+            2);
+
+    assertEquals("{\"price\":1.56,\"item\":{\"price\":-1.55}}", result.toString());
+  }
+
   @Test
   public void testConvertNumericField() throws Exception {
     ObjectNode data = OBJECT_MAPPER.createObjectNode();
@@ -347,7 +471,7 @@ public class TestBigqueryRecordConverter {
     List<BigqueryFieldOption> fields = new ArrayList<>();
     fields.add(createFieldOption("created_at", "TIMESTAMP", "%Y/%m/%d %H:%M:%S"));
 
-    JsonNode result = BigqueryRecordConverter.convertRecordValue(data, fields, factoryOf(task));
+    JsonNode result = BigqueryRecordConverter.convertRecordValue(data, fields, factoryOf(task), 9);
     assertEquals("2020-05-01 12:00:00.000000 +09:00", result.get("created_at").asText());
   }
 
@@ -369,7 +493,7 @@ public class TestBigqueryRecordConverter {
             createFieldOption("updated_at", "DATETIME", format),
             createFieldOption("birth_date", "DATE", format));
 
-    JsonNode result = BigqueryRecordConverter.convertRecordValue(data, fields, factoryOf(task));
+    JsonNode result = BigqueryRecordConverter.convertRecordValue(data, fields, factoryOf(task), 9);
     assertEquals("2020-05-01 23:00:00.000000 +09:00", result.get("created_at").asText());
     assertEquals("2020-05-01 23:00:00.000000", result.get("updated_at").asText());
     assertEquals("2020-05-01", result.get("birth_date").asText());

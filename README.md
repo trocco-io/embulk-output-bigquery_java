@@ -330,6 +330,11 @@ A `java:` output pattern with a zone name letter (`VV`, `z`) is refused: there i
 A `timestamp_format` that reads no field of a time (`%Z` alone) is refused up front; ruby fails on the first value.
 A day of the year or a week (`%j`, `%U`, `%W`) is read and dropped with no error: `2020-123` with `%Y-%j` is 2020-01-01.
 
+A `string` column converted to `INTEGER`, `FLOAT`, `NUMERIC` or `BOOLEAN` is read as the ruby plugin reads it too.
+That is with ruby's `Integer()`, `Float()` and `BigDecimal()`, and `true` or `false` in lower case only.
+Loaded data can change for a configuration that ran before: an `INTEGER` with a leading zero is octal (`010` is 8).
+A `NUMERIC` that is not a number (`abc`, an empty text) is 0 where it failed the run, so check such a column.
+
 Example)
 
 ```yaml
