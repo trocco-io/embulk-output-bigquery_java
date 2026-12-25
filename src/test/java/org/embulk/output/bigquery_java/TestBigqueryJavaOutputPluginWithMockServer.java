@@ -1293,6 +1293,31 @@ public class TestBigqueryJavaOutputPluginWithMockServer {
     }
   }
 
+  // Likewise for delete_in_advance: the destination is deleted and made again before the input
+  // is read, so an empty input leaves it empty, and the table update still runs with no load.
+  @Test
+  public void testRunDeleteInAdvanceModeUpdatesTheTableWhenInputIsEmpty() throws Exception {
+    try (RequestCursor requests =
+        BigqueryMockWebServerTestUtil.runWithMockServer(
+            embulk,
+            testFolder,
+            loadTestHostConfig(embulk, c -> c.set("mode", "delete_in_advance")),
+            Collections.singletonList("c0:string"),
+            datasetResponse(),
+            deleteResponse(),
+            tableResponse(),
+            tableResponse())) {
+      assertGetDataset(requests.next());
+      assertDeleteTable(requests.next(), "table"); // autoCreate()
+
+      RecordedRequest createTable = requests.next();
+      assertPostTables(createTable);
+      assertEquals("table", tableIdOf(requestBodyJson(createTable), "tableReference"));
+
+      assertGetTable(requests.next(), "table"); // updateTableIfNeed()
+    }
+  }
+
   // An empty append still copies the (empty) temp table, but before_load is not run: as before
   // the run went on past "Nothing for transfer", so a before_load that clears what the input is
   // about to replace can't leave the destination cleared with nothing appended.
