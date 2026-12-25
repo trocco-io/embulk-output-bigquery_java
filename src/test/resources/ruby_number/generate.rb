@@ -7,6 +7,7 @@
 #   integer_to_float   Float(value), the text read as an Integer (a number in a RECORD's JSON)
 #   decimal            BigDecimal(text).round(9, BigDecimal::ROUND_CEILING), the text as a String
 #   float_to_decimal   the same of value.to_s, the text read as a Float (a number in a RECORD's JSON)
+#   float_to_s         value.to_s as it is, the text read as a Float (a double column written as a STRING)
 #
 # The expected value is the result's to_s (see float_text for a Float, and to_s("F") for a BigDecimal),
 # or ERR where ruby raises. In the text, \t \n \v \f \r \0 \s
@@ -53,6 +54,7 @@ ARGF.each_line do |line|
       when "integer_to_float" then float_text(Float(Integer(value)))
       when "decimal" then decimal_text(BigDecimal(value))
       when "float_to_decimal" then decimal_text(BigDecimal(Float(value).to_s))
+      when "float_to_s" then Float(value).to_s
       else raise "unknown kind #{kind}"
       end
     rescue StandardError, Java::JavaLang::Throwable
